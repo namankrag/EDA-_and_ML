@@ -1,10 +1,15 @@
-numpy
-pandas
-matplotlib
-seaborn
+# LoanSense — app (runtime) dependencies
+# Pinned exactly (==) for reproducibility. Python 3.11.9 (see .python-version).
+# Verified 2026-11-27 in a clean venv (Python 3.12.3 in this VM; 3.11.9 not
+# available here — see FIX_LOG.md): `pip install -r requirements-dev.txt`,
+# `pip check` clean. requirements.lock is the real `pip freeze` from that install.
+#
+# scipy is a DIRECT dependency (review m3): train.py:22 and project.ipynb
+# import `scipy.stats.norm`. It is pinned here, not left to transitive resolution.
+numpy==2.2.6
+pandas==2.3.3
 scikit-learn==1.8.0
-joblib
-jupyter
-streamlit
-plotly
-scipy
+scipy==1.16.3
+joblib==1.5.2
+streamlit==1.51.0
+plotly==5.24.1
