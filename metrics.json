@@ -1,17 +1,17 @@
 {
   "run_date": "2026-11-27",
   "versions": {
-    "python": "3.12.3",
-    "numpy": "2.2.6",
-    "pandas": "2.3.3",
-    "matplotlib": "3.10.7",
+    "python": "3.11.9",
+    "numpy": "2.4.3",
+    "pandas": "3.0.2",
+    "matplotlib": "3.10.9",
     "seaborn": "0.13.2",
     "scikit-learn": "1.8.0",
-    "scipy": "1.16.3",
-    "joblib": "1.5.2"
+    "scipy": "1.17.1",
+    "joblib": "1.5.3"
   },
   "data_sha256": "7045ee59aa3866972e639f3aa04a885286d82da1102f519037d3e4db57b7ec99",
-  "model_sha256": "ef665004760f80b5827fea38b752a987e499e0a5b2c8a11b975c26f4325be30d",
+  "model_sha256": "f98521c3cb1f4b08b8b336f21aeda4d077b944c48f61af0be84f7a094909e82f",
   "random_state": 42,
   "data": {
     "rows_raw": 1000,
