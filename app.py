@@ -32,9 +32,14 @@ import plotly.express as px
 import plotly.graph_objects as go
 import sklearn
 import streamlit as st
-from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
 
 logger = logging.getLogger(__name__)
 
@@ -116,10 +121,32 @@ except Exception:
     st.error("Could not load the metrics file. Try again later.")
     st.stop()
 
+SELECTED_MODEL = str(METRICS.get("selected_model", "Gradient Boosting"))
+ALLOWED_ESTIMATORS = {
+    "Decision Tree": DecisionTreeClassifier,
+    "Random Forest": RandomForestClassifier,
+    "Gradient Boosting": GradientBoostingClassifier,
+    "Logistic Regression": LogisticRegression,
+    "KNN": KNeighborsClassifier,
+    "SVM (rbf)": SVC,
+    "Naive Bayes": GaussianNB,
+}
+RUN_DATE = str(METRICS.get("run_date", ""))
+TRAIN_N = int(METRICS.get("data", {}).get("train_n", 0))
+if SELECTED_MODEL in ("Decision Tree", "Random Forest", "Gradient Boosting"):
+    IMP_TITLE = "Gini importance"
+    IMP_AXIS = "Gini Importance (%)"
+elif SELECTED_MODEL == "Logistic Regression":
+    IMP_TITLE = "|coefficient| importance"
+    IMP_AXIS = "|Coefficient| Share (%)"
+else:
+    IMP_TITLE = "encoded permutation importance"
+    IMP_AXIS = "Permutation F1 Importance (%)"
+
 DEFAULT_THRESHOLD = float(
     METRICS.get("threshold", {}).get("chosen_threshold", 0.5)
 )
-TEST = METRICS["test_chosen_model"]  # tuned GB, test at 0.5
+TEST = METRICS["test_chosen_model"]  # selected tuned model at chosen threshold
 CM = METRICS["test_confusion_matrix"]  # tn / fp / fn / tp
 # Test KPIs re-derived from the confusion-matrix counts (B6) — never
 # hard-coded in a second place.
@@ -215,8 +242,8 @@ FONT_FAMILY = (
 )
 FONT_DISPLAY = "Fraunces, Georgia, 'Times New Roman', serif"
 
-MODEL_COLORS = {
-    "Gradient Boosting": "#C9A227",  # ACCENT — selected model, solid, widest
+_MUTED_MODEL_COLORS = {
+    "Gradient Boosting": "#6E9B9E",  # muted teal-grey
     "Random Forest": "#7F9BB0",      # muted slate blue-grey
     "Decision Tree": "#B59A6B",      # muted warm tan
     "SVM (rbf)": "#A08CA0",          # dusty mauve-grey
@@ -224,8 +251,11 @@ MODEL_COLORS = {
     "Naive Bayes": "#8A9A6B",        # muted olive-sage
     "KNN": "#B08A8A",                # dusty rose-grey (muted, not red)
 }
-# Legend order is tuned test ROC-AUC descending (GB 0.9873 -> KNN 0.9004).
-MODEL_ORDER = [
+MODEL_COLORS = {
+    name: (ACCENT if name == SELECTED_MODEL else color)
+    for name, color in _MUTED_MODEL_COLORS.items()
+}
+_DEFAULT_MODEL_ORDER = [
     "Gradient Boosting",
     "Random Forest",
     "Decision Tree",
@@ -234,15 +264,25 @@ MODEL_ORDER = [
     "Logistic Regression",
     "KNN",
 ]
+_tuned_test_scores = METRICS.get("tuned_test_at_0.5", {}) or {}
+MODEL_ORDER = sorted(
+    _DEFAULT_MODEL_ORDER,
+    key=lambda name: float(_tuned_test_scores.get(name, {}).get("roc_auc", -1)),
+    reverse=True,
+) if _tuned_test_scores else list(_DEFAULT_MODEL_ORDER)
 # Dash + width are the redundant encoding (charts draft, kept as-is).
-MODEL_LINE = {
-    "Gradient Boosting": dict(dash="solid", width=2.75),
+_MUTED_MODEL_LINE = {
+    "Gradient Boosting": dict(dash="dashdot", width=2.0),
     "Random Forest": dict(dash="solid", width=2.25),
     "Decision Tree": dict(dash="dash", width=2.25),
     "SVM (rbf)": dict(dash="dashdot", width=2.0),
     "Logistic Regression": dict(dash="longdash", width=2.0),
     "Naive Bayes": dict(dash="dot", width=2.25),
     "KNN": dict(dash="dash", width=1.75),
+}
+MODEL_LINE = {
+    name: (dict(dash="solid", width=2.75) if name == SELECTED_MODEL else spec)
+    for name, spec in _MUTED_MODEL_LINE.items()
 }
 REFERENCE_LINE = dict(dash="dash", color=REFERENCE, width=1.5)
 
@@ -472,15 +512,21 @@ def calibration_figure(mean_predicted, observed_rate, bin_counts=None):
         customdata = None
     fig.add_trace(go.Scatter(
         x=list(mean_predicted), y=list(observed_rate),
-        mode="markers", name="Tuned GB",
+        mode="markers", name=f"Tuned {SELECTED_MODEL}",
         marker=dict(size=9, color=ACCENT,
                     line=dict(color=INK, width=1)),
         customdata=customdata, hovertemplate=hover))
-    fig.add_annotation(
-        x=0.23, y=0.62, text="No bin centre<br>0.03–0.43",
-        showarrow=False,
-        font=dict(family=FONT_FAMILY, size=12, color=INK_SECONDARY),
-        bgcolor="rgba(0,0,0,0)")
+    _sorted_x = sorted(float(x) for x in mean_predicted)
+    if len(_sorted_x) >= 2:
+        _gap_pair = max(zip(_sorted_x, _sorted_x[1:]), key=lambda p: p[1] - p[0])
+        if _gap_pair[1] - _gap_pair[0] >= 0.15:
+            fig.add_annotation(
+                x=(_gap_pair[0] + _gap_pair[1]) / 2,
+                y=0.62,
+                text=f"No bin centre<br>{_gap_pair[0]:.2f}–{_gap_pair[1]:.2f}",
+                showarrow=False,
+                font=dict(family=FONT_FAMILY, size=12, color=INK_SECONDARY),
+                bgcolor="rgba(0,0,0,0)")
     return style_fig(
         fig, height=380,
         x_title="Mean predicted probability",
@@ -546,8 +592,8 @@ def permutation_figure(features, means, stds):
         margin=MARGIN_HBAR, legend="none")
 
 
-def importance_figure(features, importances_pct):
-    """Horizontal Gini-importance bars, top 8 (Gradient Boosting).
+def importance_figure(features, importances_pct, x_title=None):
+    """Horizontal feature-importance bars, top 8 (selected model).
 
     Value labels are brass 13 px bold (visual-identity §7.6.10).
     """
@@ -562,7 +608,7 @@ def importance_figure(features, importances_pct):
             line=dict(color=PANEL_LINE, width=1))))
     fig.update_layout(coloraxis_showscale=False)
     return style_fig(
-        fig, height=380, x_title="Gini Importance (%)",
+        fig, height=380, x_title=x_title or IMP_AXIS,
         margin=MARGIN_HBAR, legend="none")
 
 
@@ -929,9 +975,10 @@ def _load_model_cached(model_hash, model_mtime):
     # crafted substitute passes every check here; see MODEL_CARD.md
     # "Accepted residual (B3)").
     _prep, _clf = _pipeline_parts(loaded)
-    if _clf is None or not isinstance(_clf, GradientBoostingClassifier):
+    expected_cls = ALLOWED_ESTIMATORS.get(SELECTED_MODEL)
+    if expected_cls is None or _clf is None or not isinstance(_clf, expected_cls):
         raise TypeError(
-            "Loaded model is not the expected Gradient Boosting pipeline")
+            f"Loaded model is not the expected {SELECTED_MODEL} pipeline")
     return loaded
 
 
@@ -941,30 +988,30 @@ def _load_dataset_cached(data_mtime):
 
 
 @st.cache_data
-def _cat_approval_rates(df, feature):
+def _cat_approval_rates(_df, feature, cache_key=None):
     """Cached EDA aggregation (m12): approval rate per category.
 
     Missing values are kept as an explicit "Missing" group (m41),
     matching the notebook — plain groupby would silently drop them.
     """
-    _cat = df[feature]
+    _cat = _df[feature]
     if str(_cat.dtype) == "category":
         _cat = _cat.astype(object)
     _cat = _cat.fillna("Missing")
-    grp = df.assign(**{feature: _cat}).groupby(feature)["Loan_Approved"].apply(
+    grp = _df.assign(**{feature: _cat}).groupby(feature)["Loan_Approved"].apply(
         lambda x: (x == "Yes").mean() * 100).reset_index()
     grp.columns = [feature, "Approval_Rate"]
     return grp.sort_values(by="Approval_Rate", ascending=False)
 
 
 @st.cache_data
-def _corr_matrix(df):
+def _corr_matrix(_df, cache_key=None):
     """Cached correlation matrix over known numeric features only (m8)."""
-    return df[NUMERIC_FEATURES].corr().round(2)
+    return _df[NUMERIC_FEATURES].corr().round(2)
 
 
 @st.cache_data
-def _historical_probs(_model, df):
+def _historical_probs(_model, _df, cache_key=None):
     """Predicted approval probabilities on labelled historical rows.
 
     Used only by the Cutoff Simulator (M17). These rows include training
@@ -972,8 +1019,8 @@ def _historical_probs(_model, df):
     not holdout estimates — stated next to the simulator.
     """
     pos = _positive_class_index(_model)
-    probs = _model.predict_proba(df[MODEL_FEATURES])[:, pos]
-    y = (df["Loan_Approved"] == "Yes").astype(int).to_numpy()
+    probs = _model.predict_proba(_df[MODEL_FEATURES])[:, pos]
+    y = (_df["Loan_Approved"] == "Yes").astype(int).to_numpy()
     return probs, y
 
 
@@ -1231,8 +1278,8 @@ for _k, _v in PRESETS["Enter your own values"].items():
 # the model facts move to the Tab 3 header.
 st.title("LoanSense — Loan-approval prediction demo")
 st.write(
-    "See how a tuned Gradient Boosting model reproduces past "
-    "loan-approval decisions on 950 labelled applications. A demo, not a "
+    f"See how a tuned {SELECTED_MODEL} model reproduces past "
+    f"loan-approval decisions on {n_labelled:,} labelled applications. A demo, not a "
     "lending decision — it says nothing about whether a loan will be repaid."
 )
 st.caption(
@@ -1754,10 +1801,10 @@ with tab_predict:
         _gini_str, _perm_str = _importance_strings()
         if _gini_str and _perm_str:
             st.write(
-                "Only four inputs materially move this model — Gini "
-                f"importance: {_gini_str}. Permutation importance on "
+                f"Strongest inputs in {SELECTED_MODEL} — {IMP_TITLE}: "
+                f"{_gini_str}. Permutation importance on "
                 f"the test set (drop in F1 when shuffled): {_perm_str}. "
-                "Everything else is flat or nearly flat; see below.")
+                "Other inputs have smaller or near-zero impact; see below.")
         _cfs = _what_would_change(
             model, values, prob_approval, pred_threshold) \
             if model is not None else []
@@ -1794,15 +1841,15 @@ with tab_predict:
         if _zero_feats:
             st.write(
                 "Changing any of these does not change this model's "
-                "result: " + ", ".join(_zero_feats) + " — each has Gini "
-                "importance 0.0 in metrics.json (and permutation "
+                "result: " + ", ".join(_zero_feats) + f" — each has {IMP_TITLE} "
+                "0.0 in metrics.json (and permutation "
                 "importance 0.0 where it was measured). So if you change "
                 "one of them and the result stays the same, that is the "
                 "model working as trained, not a bug.")
         if _near_feats:
             st.write(
                 "Almost no effect either: " + ", ".join(_near_feats) +
-                " — permutation importance 0.0 and Gini share 0.1% or "
+                " — permutation importance 0.0 and importance share 0.1% or "
                 "less each, so they barely move the result.")
         st.caption(
             "These are the model's responses for this applicant, not "
@@ -1859,8 +1906,10 @@ with tab_eda:
         _kpi_r1_c1, _kpi_r1_c2 = st.columns(2)
         with _kpi_r1_c1:
             with st.container(border=True):
-                st.metric("Labelled applications", f"{n_labelled}",
-                          help="1,000 rows in total; 50 have no outcome recorded")
+                _n_total = len(raw_df)
+                _n_unlabelled = int(raw_df["Loan_Approved"].isna().sum())
+                st.metric("Labelled applications", f"{n_labelled:,}",
+                          help=f"{_n_total:,} rows in total; {_n_unlabelled:,} have no outcome recorded")
         with _kpi_r1_c2:
             with st.container(border=True):
                 st.metric("Approval rate", f"{approval_rate:.1f}%",
@@ -1869,8 +1918,10 @@ with tab_eda:
         with _kpi_r2_c1:
             with st.container(border=True):
                 avg_cs = clean_df["Credit_Score"].mean()
+                _cs_min = clean_df["Credit_Score"].min()
+                _cs_max = clean_df["Credit_Score"].max()
                 st.metric("Mean Credit Score", f"{avg_cs:.0f}",
-                          help="Credit scores in this data run from 550 to 799.")
+                          help=f"Credit scores in this data run from {_cs_min:.0f} to {_cs_max:.0f}.")
         with _kpi_r2_c2:
             with st.container(border=True):
                 med_dti = clean_df["DTI_Ratio"].median()
@@ -2004,7 +2055,10 @@ with tab_eda:
                 ["Employment_Status", "Employer_Category", "Education_Level",
                  "Property_Area", "Loan_Purpose", "Gender", "Marital_Status"],
                 index=0)
-            cat_grp = _cat_approval_rates(clean_df, cat_feature)
+            cat_grp = _cat_approval_rates(
+                clean_df, cat_feature,
+                cache_key=(METRICS.get("data_sha256"), len(clean_df)),
+            )
             fig_bar = px.bar(
                 cat_grp, x=cat_feature, y="Approval_Rate",
                 color="Approval_Rate",
@@ -2084,7 +2138,10 @@ with tab_eda:
             st.caption(
                 "Correlations between the model's numeric inputs only. "
                 "The outcome is not shown here.")
-            corr_matrix = _corr_matrix(clean_df)
+            corr_matrix = _corr_matrix(
+                clean_df,
+                cache_key=(METRICS.get("data_sha256"), len(clean_df)),
+            )
             # Fix B (2026-11-28): text_auto=True squeezed two-character
             # values into ~28 px cells at 390 px and they vanished.
             # Cell values are off; the colour pattern + colourbar carry
@@ -2214,11 +2271,29 @@ with tab_eda:
             _band_range = (
                 f"roughly {min(_band_rates):.0%}–{max(_band_rates):.0%}"
                 if _band_rates else "roughly 42–55%")
+            _low_rates = [
+                float(b["approval_rate"])
+                for _bands, _keep in (
+                    (METRICS.get("bands", {}).get("credit_score", []),
+                     lambda b: float(b["band"].split("-")[0]) < 650),
+                    (METRICS.get("bands", {}).get("dti", []),
+                     lambda b: float(b["band"].split("-")[0]) >= 0.40))
+                for b in _bands if _keep(b)]
+            _min_band_n = min(
+                [int(b["n"]) for _bands in METRICS.get("bands", {}).values()
+                 for b in _bands],
+                default=0,
+            )
+            _low_max = max(_low_rates) if _low_rates else 0.0
+            _low_desc = (
+                "0%" if _low_max < 0.0005
+                else f"at most {_low_max:.1%} (0–{_low_max:.1%})"
+            )
             st.caption(
-                "Text summary: this is a step, not a slope — approval is 0% "
-                "in every Credit Score band below 650 and in every DTI band "
+                "Text summary: this is a step, not a slope — approval is "
+                f"{_low_desc} in every Credit Score band below 650 and in every DTI band "
                 f"at 0.40 or above, and {_band_range} in the bands above 650 / "
-                "below 0.40. Read the n under each bar; every band has n ≥ 150.")
+                f"below 0.40. Read the n under each bar; every band has n ≥ {_min_band_n:,}.")
 
         with st.container(border=True):
             st.markdown("#### Missing data")
@@ -2273,8 +2348,8 @@ with tab_eda:
             st.caption(
                 "Text summary: larger loans at lower incomes are mostly "
                 "rejected, but there is no clean ratio line — consistent "
-                "with the feature-engineering test, where Loan-to-Income did "
-                "not improve Gradient Boosting.")
+                "with the feature-engineering test, where adding Loan-to-Income did "
+                "not improve Gradient Boosting and was dropped before model selection.")
 
 
 # ==============================================================================
@@ -2282,22 +2357,23 @@ with tab_eda:
 # ==============================================================================
 with tab_model:
     st.markdown("### How the model performs")
+    _run_date_note = f", run {RUN_DATE}" if RUN_DATE else ""
     st.caption(
         "Cross-validation (5-fold) was run on the training set only "
-        f"(n=760). Test scores come from one holdout check (n={_CM_N}) at a "
-        f"{TEST['threshold']:.2f} cutoff. Source: metrics.json, re-run 2026-11-27.")
+        f"(n={TRAIN_N:,}). Test scores come from one holdout check (n={_CM_N:,}) at a "
+        f"{TEST['threshold']:.2f} cutoff. Source: metrics.json{_run_date_note}.")
     # Model facts, moved here from the removed sidebar (layout §3.2).
     # Values still read from METRICS / TEST / _CM_N — nothing re-typed.
     _bp = METRICS.get("selected_model_best_params", {})
     _bp_text = ", ".join(
         f"{k.replace('model__', '')}={v}" for k, v in _bp.items())
     st.markdown(
-        f"**Model:** Gradient Boosting (tuned) · **Test F1:** "
+        f"**Model:** {SELECTED_MODEL} (tuned) · **Test F1:** "
         f"`{TEST['f1']:.3f}` | **ROC-AUC:** `{TEST['roc_auc']:.3f}`")
     st.caption(
         f"Tuned CV F1 {METRICS.get('selected_model_best_cv_f1', 0):.4f} "
-        f"({_bp_text}). Test n={_CM_N}, threshold {TEST['threshold']:.2f}. "
-        "Source: metrics.json (re-run 2026-11-27).")
+        f"({_bp_text}). Test n={_CM_N:,}, threshold {TEST['threshold']:.2f}. "
+        f"Source: metrics.json{_run_date_note}.")
 
     with st.container(border=True):
         st.markdown("#### Model comparison")
@@ -2334,8 +2410,8 @@ with tab_model:
         # marker, not a colour highlight. Data is unchanged.
         _df_display = df_leaderboard.copy()
         _df_display.loc[
-            _df_display["Model"] == "Gradient Boosting", "Model"] = (
-            "★ Gradient Boosting")
+            _df_display["Model"] == SELECTED_MODEL, "Model"] = (
+            f"★ {SELECTED_MODEL}")
         # Fix C (2026-11-28): Dummy (most_frequent) was never tuned, so
         # its "Tuned CV F1" / "Tuned Test F1" cells are NaN in the numeric
         # frame and used to render as NaN. Display "—" instead; the
@@ -2348,7 +2424,7 @@ with tab_model:
             _df_display, width="stretch", hide_index=True,
             column_config={
                 "CV F1": st.column_config.NumberColumn(
-                    format="%.3f", help="5-fold CV mean on train (n=760)"),
+                    format="%.3f", help=f"5-fold CV mean on train (n={TRAIN_N:,})"),
                 "CV F1 std": st.column_config.NumberColumn(format="%.3f"),
                 "Tuned CV F1": st.column_config.TextColumn(
                     help="Tuned best_score_; '—' means the model was never "
@@ -2369,15 +2445,22 @@ with tab_model:
         st.markdown(
             '<p class="swipe-hint">Swipe sideways to see all columns</p>',
             unsafe_allow_html=True)
-        st.caption(
-            f"Text summary: Gradient Boosting leads on CV F1 "
-            f"({float(_cv['Gradient Boosting']['f1']['mean']):.3f}) and "
-            f"was selected on tuned CV F1 "
-            f"({METRICS.get('selected_model_best_cv_f1', 0):.4f}); its "
-            f"tuned holdout test F1 is {TEST['f1']:.4f}. "
+        _cv_leader_name, _cv_leader_vals = max(
+            _cv.items(), key=lambda kv: float(kv[1]["f1"]["mean"]))
+        _dummy_row = _cv.get("Dummy (most_frequent)", {})
+        _dummy_note = (
             "Dummy (most_frequent) is the reference baseline: CV "
-            f"accuracy {float(_cv['Dummy (most_frequent)']['accuracy']['mean']):.3f}, "
-            f"F1 {float(_cv['Dummy (most_frequent)']['f1']['mean']):.3f}. "
+            f"accuracy {float(_dummy_row['accuracy']['mean']):.3f}, "
+            f"F1 {float(_dummy_row['f1']['mean']):.3f}. "
+            if _dummy_row else ""
+        )
+        st.caption(
+            f"Text summary: {SELECTED_MODEL} was selected on tuned CV F1 "
+            f"({METRICS.get('selected_model_best_cv_f1', 0):.4f}; untuned CV F1 "
+            f"leader: {_cv_leader_name} at "
+            f"{float(_cv_leader_vals['f1']['mean']):.3f}); its tuned holdout "
+            f"test F1 at {TEST['threshold']:.2f} is {TEST['f1']:.4f}. "
+            f"{_dummy_note}"
             "CV and test columns must not be compared directly — "
             "CV is on the training split, test is the single holdout. "
             "Tuned CV F1 has no fold std in metrics.json (only the tuned "
@@ -2421,10 +2504,11 @@ with tab_model:
 
     with mod_c1:
         with st.container(border=True):
-            st.markdown("#### Which inputs mattered most (Gini importance)")
-            st.caption("Share of the model's Gini importance. This is not how much each input caused the outcome.")
+            st.markdown(f"#### Which inputs mattered most ({IMP_TITLE})")
+            st.caption(f"Share of the model's {IMP_TITLE}. This is not how much each input caused the outcome.")
             prep, clf = _pipeline_parts(model)
             feat_imp = None
+            _needs_metrics_fallback = False
             if clf is not None and hasattr(clf, "feature_importances_"):
                 try:
                     raw_names = (prep.get_feature_names_out()
@@ -2432,22 +2516,43 @@ with tab_model:
                                  and hasattr(prep, "get_feature_names_out")
                                  else [f"feature_{i}" for i in range(
                                      len(clf.feature_importances_))])
+                    _raw_vals = clf.feature_importances_
+                    _tot = float(np.sum(_raw_vals))
                     feat_imp = pd.DataFrame({
                         "Feature": [clean_feature_name(f) for f in raw_names],
-                        "Importance": clf.feature_importances_ * 100,
+                        "Importance": (_raw_vals / _tot * 100) if _tot > 0 else _raw_vals * 0.0,
                     })
                 except Exception:
                     logger.exception("Could not read live feature importances")
                     feat_imp = None
+                    _needs_metrics_fallback = True
+            elif clf is not None and hasattr(clf, "coef_"):
+                try:
+                    raw_names = (prep.get_feature_names_out()
+                                 if prep is not None
+                                 and hasattr(prep, "get_feature_names_out")
+                                 else [f"feature_{i}" for i in range(
+                                     len(clf.coef_[0]))])
+                    _raw_vals = np.abs(clf.coef_[0])
+                    _tot = float(np.sum(_raw_vals))
+                    feat_imp = pd.DataFrame({
+                        "Feature": [clean_feature_name(f) for f in raw_names],
+                        "Importance": (_raw_vals / _tot * 100) if _tot > 0 else _raw_vals * 0.0,
+                    })
+                except Exception:
+                    logger.exception("Could not read live coefficients")
+                    feat_imp = None
+                    _needs_metrics_fallback = True
             if feat_imp is None:
-                # Fallback: the re-run's recorded importances (metrics.json).
+                # Recorded importances from metrics.json (e.g. encoded permutation F1 for kernel/non-tree models).
                 _fi = METRICS.get("feature_importance", {})
                 feat_imp = pd.DataFrame({
                     "Feature": [clean_feature_name(k) for k in _fi],
                     "Importance": [float(v["share_pct"]) for v in _fi.values()],
                 })
-                st.info("Live importances unavailable — showing the "
-                        "values recorded in metrics.json.")
+                if _needs_metrics_fallback:
+                    st.info("Live importances unavailable — showing the "
+                            "values recorded in metrics.json.")
             feat_imp = feat_imp.sort_values(
                 by="Importance", ascending=True).tail(8)
             fig_imp = importance_figure(
@@ -2458,9 +2563,9 @@ with tab_model:
                 _top_imp = feat_imp.sort_values(
                     by="Importance", ascending=False).iloc[0]
                 st.caption(
-                    f"Text summary: the largest Gini importance is "
+                    f"Text summary: the largest {IMP_TITLE} share is "
                     f"{_top_imp['Feature']} at {_top_imp['Importance']:.1f}%; "
-                    "only the top 8 features are shown. Gini importance is "
+                    "only the top 8 features are shown. Importance share is "
                     "not variance explained and not a causal effect.")
 
     with mod_c2:
@@ -2469,10 +2574,12 @@ with tab_model:
             st.caption(f"One holdout test, {_CM_N} labelled cases.")
             fig_cm = confusion_figure(_CM_TN, _CM_FP, _CM_FN, _CM_TP)
             st.plotly_chart(fig_cm, width="stretch")
+            _fn_word = "applicant was" if _CM_FN == 1 else "applicants were"
+            _fp_word = "applicant was" if _CM_FP == 1 else "applicants were"
             st.caption(
                 f"Text summary: TN {_CM_TN}, FP {_CM_FP}, FN {_CM_FN}, "
-                f"TP {_CM_TP} — only {_CM_FN} approved applicant was missed, "
-                f"and {_CM_FP} rejected applicants were wrongly approved.")
+                f"TP {_CM_TP} — {_CM_FN} approved {_fn_word} missed, "
+                f"and {_CM_FP} rejected {_fp_word} wrongly approved.")
             # KPIs derived from the matrix counts above (B6).
             cm_kpi1, cm_kpi2, cm_kpi3 = st.columns(3)
             with cm_kpi1:
@@ -2492,40 +2599,51 @@ with tab_model:
     # --- New visualisations (Model): ROC, PR, calibration, threshold,
     # permutation importance — all from metrics.json (curves / oof_table). ---
     _curves = METRICS.get("curves", {})
+    _tt = METRICS.get("tuned_test_at_0.5", {}) or {}
     if _curves.get("roc"):
         with st.container(border=True):
             st.markdown("#### ROC curves — tuned models, test set")
             st.plotly_chart(_curve_fig(_curves["roc"], "roc"),
                             width="stretch")
-            _gb_auc = float(METRICS.get("tuned_test_at_0.5", {})
-                            .get("Gradient Boosting", {}).get("roc_auc", 0))
-            _knn_auc = float(METRICS.get("tuned_test_at_0.5", {})
-                             .get("KNN", {}).get("roc_auc", 0))
-            st.caption(
-                f"Text summary: Gradient Boosting leads (ROC-AUC {_gb_auc:.3f}); "
-                f"KNN is lowest ({_knn_auc:.3f}). A curve above the diagonal "
-                "ranks approvals above rejections; it does not by itself say "
-                "the model is right at threshold 0.50.")
+            if _tt:
+                _roc_hi_n, _roc_hi_v = max(
+                    _tt.items(), key=lambda kv: float(kv[1].get("roc_auc", 0)))
+                _roc_lo_n, _roc_lo_v = min(
+                    _tt.items(), key=lambda kv: float(kv[1].get("roc_auc", 0)))
+                _sel_auc = float(
+                    _tt.get(SELECTED_MODEL, {}).get("roc_auc", TEST.get("roc_auc", 0)))
+                st.caption(
+                    f"Text summary: {_roc_hi_n} has highest test ROC-AUC "
+                    f"({float(_roc_hi_v['roc_auc']):.3f}); selected {SELECTED_MODEL} "
+                    f"is {_sel_auc:.3f}; {_roc_lo_n} is lowest "
+                    f"({float(_roc_lo_v['roc_auc']):.3f}). A curve above the "
+                    "diagonal ranks approvals above rejections; it does not by "
+                    f"itself say the model is right at threshold {TEST['threshold']:.2f}.")
 
     if _curves.get("pr"):
         with st.container(border=True):
             st.markdown("#### Precision–recall curves — tuned models, test set")
             st.plotly_chart(_curve_fig(_curves["pr"], "pr"),
                             width="stretch")
-            _gb_ap = float(METRICS.get("tuned_test_at_0.5", {})
-                           .get("Gradient Boosting", {})
-                           .get("average_precision", 0))
-            _knn_ap = float(METRICS.get("tuned_test_at_0.5", {})
-                            .get("KNN", {}).get("average_precision", 0))
-            st.caption(
-                f"Text summary: with only "
-                f"{float(METRICS.get('data', {}).get('test_approval_rate', 0.316)):.1%} "
-                f"approvals, PR is the honest view. GB average precision "
-                f"{_gb_ap:.3f}; KNN {_knn_ap:.3f} is weakest.")
+            if _tt:
+                _pr_hi_n, _pr_hi_v = max(
+                    _tt.items(), key=lambda kv: float(kv[1].get("average_precision", 0)))
+                _pr_lo_n, _pr_lo_v = min(
+                    _tt.items(), key=lambda kv: float(kv[1].get("average_precision", 0)))
+                _sel_ap = float(
+                    _tt.get(SELECTED_MODEL, {}).get(
+                        "average_precision", TEST.get("average_precision", 0)))
+                st.caption(
+                    f"Text summary: with "
+                    f"{float(METRICS.get('data', {}).get('test_approval_rate', 0)):.1%} "
+                    f"approvals, PR is the honest view. Selected {SELECTED_MODEL} "
+                    f"average precision is {_sel_ap:.3f} (highest: {_pr_hi_n} "
+                    f"{float(_pr_hi_v['average_precision']):.3f}; "
+                    f"lowest: {_pr_lo_n} {float(_pr_lo_v['average_precision']):.3f}).")
 
     if _curves.get("calibration_gb"):
         with st.container(border=True):
-            st.markdown("#### Calibration — tuned Gradient Boosting, test set")
+            st.markdown(f"#### Calibration — tuned {SELECTED_MODEL}, test set")
             _cal = _curves["calibration_gb"]
             # Fix B (2026-11-28): bin sizes, computed (not hard-coded)
             # by _calibration_bin_counts(); None if they cannot be
@@ -2542,13 +2660,22 @@ with tab_model:
                 "probabilities sit near 0 or near 1 — and probabilities are "
                 "uncalibrated here, so this is a check, not proof of calibration.")
             if _bin_counts is not None:
+                _sorted_cal = sorted(float(x) for x in _cal["mean_predicted"])
+                _gap_str = ""
+                if len(_sorted_cal) >= 2:
+                    _g0, _g1 = max(
+                        zip(_sorted_cal, _sorted_cal[1:]), key=lambda p: p[1] - p[0])
+                    if _g1 - _g0 >= 0.15:
+                        _gap_str = (
+                            f" The bin centres jump from {_g0:.3f} to {_g1:.3f} with no "
+                            "bin in between, so the points are shown as markers "
+                            "with no connecting line across that stretch."
+                        )
                 _cal_caption += (
-                    " Bin sizes (test n=190, in order of mean predicted "
+                    f" Bin sizes (test n={sum(_bin_counts):,}, in order of mean predicted "
                     "probability): "
                     + ", ".join(str(n) for n in _bin_counts)
-                    + ". The bin centres jump from 0.034 to 0.430 with no "
-                    "bin in between, so the points are shown as markers "
-                    "with no connecting line across that stretch.")
+                    + "." + _gap_str)
             st.caption(_cal_caption)
 
     _oof = METRICS.get("threshold", {}).get("oof_table", [])
@@ -2558,17 +2685,19 @@ with tab_model:
             _oof_df = pd.DataFrame(_oof)
             fig_thr = threshold_figure(_oof_df, cutoff=float(threshold))
             st.plotly_chart(fig_thr, width="stretch")
-            _r50 = next((r for r in _oof if abs(r["threshold"] - 0.5) < 1e-9),
-                        None)
+            _r_best = min(
+                _oof, key=lambda r: (float(r.get("cost_5to1", float("inf"))),
+                                     -float(r.get("f1", 0))))
             _r90 = next((r for r in _oof if abs(r["threshold"] - 0.9) < 1e-9),
                         None)
-            if _r50 and _r90:
+            if _r_best and _r90:
                 st.caption(
-                    f"Text summary: at 0.50, precision {_r50['precision']:.3f} / "
-                    f"recall {_r50['recall']:.3f} / F1 {_r50['f1']:.3f} and "
-                    f"5·FP+FN = {_r50['cost_5to1']} (table minimum). At 0.90 "
-                    f"precision is {_r90['precision']:.3f} but recall falls to "
-                    f"{_r90['recall']:.3f} — most genuine approvals would be missed.")
+                    f"Text summary: at chosen cutoff {_r_best['threshold']:.2f}, "
+                    f"precision {_r_best['precision']:.3f} / recall {_r_best['recall']:.3f} / "
+                    f"F1 {_r_best['f1']:.3f} and 5·FP+FN = {_r_best['cost_5to1']} "
+                    f"(table minimum). At 0.90 precision is {_r90['precision']:.3f} "
+                    f"but recall falls to {_r90['recall']:.3f} — genuine approvals "
+                    "are missed.")
 
     _perm = METRICS.get("permutation_importance_test_f1_top12", {})
     if _perm:
@@ -2603,7 +2732,7 @@ with tab_model:
                     f"({_top2.iloc[0]['Mean drop in F1']:.3f}) dominates")
             st.caption(
                 f"Text summary: {_perm_lead}; "
-                "unlike Gini importance, this is measured on held-out data "
+                "unlike training-split feature weights, this is measured on held-out data "
                 "by actually shuffling the feature.")
 
     st.divider()
@@ -2624,7 +2753,11 @@ with tab_model:
             st.warning("No labelled rows — the simulator cannot run.")
         else:
             try:
-                _probs, _y = _historical_probs(model, clean_df)
+                _probs, _y = _historical_probs(
+                    model, clean_df,
+                    cache_key=(METRICS.get("model_sha256"),
+                               METRICS.get("data_sha256"), len(clean_df)),
+                )
                 _sim = _metrics_at_cutoff(_probs, _y, float(threshold))
                 # Six metrics as three rows of two (layout §7): a 3-column
                 # row stacks six-high on a phone.
@@ -2707,17 +2840,19 @@ with tab_model:
 # ==============================================================================
 with tab_insights:
     st.markdown("### About & governance")
-    # Gini wording from metrics.json (M3): shares of Gini importance.
     _fi_sorted = sorted(
         METRICS.get("feature_importance", {}).items(),
         key=lambda kv: kv[1]["share_pct"], reverse=True)
     _gini_text = " and ".join(
         f"**{clean_feature_name(k)}** ({v['share_pct']:.2f}% of the "
-        "model's Gini feature importance)"
+        f"model's {IMP_TITLE})"
         for k, v in _fi_sorted[:2])
-    _gb_f1 = float(METRICS["baseline_cv"]["Gradient Boosting"]["f1"]["mean"])
-    _lr_f1 = float(METRICS["baseline_cv"]["Logistic Regression"]["f1"]["mean"])
-    _knn_f1 = float(METRICS["baseline_cv"]["KNN"]["f1"]["mean"])
+    _sel_cv_f1 = float(METRICS.get("selected_model_best_cv_f1", 0))
+    _tuned_cv = METRICS.get("tuned", {}) or {}
+    _gb_f1 = float((_tuned_cv.get("Gradient Boosting") or {}).get("best_cv_f1", 0))
+    _knn_f1 = float((_tuned_cv.get("KNN") or {}).get("best_cv_f1", 0))
+    _rf_f1 = float((_tuned_cv.get("Random Forest") or {}).get("best_cv_f1", 0))
+    _lr_f1 = float((_tuned_cv.get("Logistic Regression") or {}).get("best_cv_f1", 0))
     # Split into three short containers (layout §7) so the takeaways are
     # scannable instead of one wall of text. Sentences and interpolated
     # values are unchanged in substance; only structure and plain wording
@@ -2726,7 +2861,7 @@ with tab_insights:
         st.markdown("#### What this is")
         st.write(
             "This is a demonstration and portfolio project, built on a "
-            "small, synthetic-looking loan-approval dataset. It shows how "
+            "synthetic-looking loan-approval dataset. It shows how "
             "a machine-learning pipeline models past approval decisions "
             "and what patterns sit behind them. It is not a lending "
             "system: it says nothing about loan performance.")
@@ -2734,16 +2869,16 @@ with tab_insights:
         st.markdown("#### What to take from this")
         st.markdown(f"""
         1. **What mattered most:**
-           * {_gini_text} together account for most of it. Gini importance is not variance explained, and it says nothing about what caused an approval.
+           * {_gini_text} together account for most of it. Importance share is associative, not variance explained, and it says nothing about what caused an approval.
            * Approvals concentrate where credit score is 650 or above and DTI is 0.40 or below — {BOUNDARY.get("in_rectangle_n", "—")} rows inside that rectangle, {BOUNDARY.get("approval_rate_inside", 0):.1%} approved inside vs {BOUNDARY.get("approval_rate_outside", 0):.1%} outside (see "Explore the data").
-        2. **Why Gradient Boosting was chosen:**
-           * The boundary is sharp and rule-like, so tree models did better than linear or distance-based ones: Gradient Boosting CV F1 {_gb_f1:.3f}, Logistic Regression {_lr_f1:.3f}, KNN {_knn_f1:.3f}.
+        2. **Why {SELECTED_MODEL} was chosen:**
+           * {SELECTED_MODEL} led tuned 5-fold CV F1 at {_sel_cv_f1:.4f} (KNN {_knn_f1:.4f}, Random Forest {_rf_f1:.4f}, Gradient Boosting {_gb_f1:.4f}, Logistic Regression {_lr_f1:.4f}), capturing the non-linear Credit Score / DTI approval region accurately.
         3. **Fairness — what was not checked:**
-           * No fairness or disparate-impact check exists in this project. Gender, Property Area and Marital Status are model inputs, and low Gini importance does not prove the model treats groups fairly. No compliance is claimed.
+           * No fairness or disparate-impact check exists in this project. Gender, Property Area and Marital Status are model inputs, and low importance share does not prove the model treats groups fairly. No compliance is claimed.
         4. **Leakage:**
            * Imputation, categorical encoding and scaling all sit inside the scikit-learn Pipeline and ColumnTransformer, so they were fitted inside each cross-validation split, not before it.
         5. **Limits:**
-           * The data looks synthetic and the labelled set is small. The target is a past approval decision, not whether the loan was repaid. DTI has no documented definition in this repo, so leakage through DTI cannot be ruled out. Probabilities are uncalibrated.
+           * The data looks synthetic (n={n_labelled:,} labelled rows). The target is a past approval decision, not whether the loan was repaid. DTI has no documented definition in this repo, so leakage through DTI cannot be ruled out. Probabilities are uncalibrated.
         """)
     with st.container(border=True):
         st.markdown("#### Built with")

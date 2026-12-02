@@ -293,9 +293,22 @@ wilson_ci = {"accuracy": wilson(ct["tp"] + ct["tn"], n_test),
 fitted = best_model.best_estimator_
 feat_names = fitted.named_steps["prep"].get_feature_names_out()
 est = fitted.named_steps["model"]
-imp = (pd.Series(est.feature_importances_, index=feat_names) if hasattr(est, "feature_importances_")
-       else pd.Series(np.abs(est.coef_[0]), index=feat_names)).sort_values(ascending=False)
-imp_table = pd.DataFrame({"importance": imp, "share_pct": (imp / imp.sum() * 100).round(2)})
+if hasattr(est, "feature_importances_"):
+    imp = pd.Series(est.feature_importances_, index=feat_names)
+elif hasattr(est, "coef_"):
+    imp = pd.Series(np.abs(est.coef_[0]), index=feat_names)
+else:
+    X_test_enc = fitted.named_steps["prep"].transform(X_test)
+    if hasattr(X_test_enc, "toarray"):
+        X_test_enc = X_test_enc.toarray()
+    perm_enc = permutation_importance(
+        est, X_test_enc, y_test, n_repeats=10, random_state=RANDOM_STATE, scoring="f1", n_jobs=-1
+    )
+    imp = pd.Series(np.maximum(perm_enc.importances_mean, 0.0), index=feat_names)
+imp = imp.sort_values(ascending=False)
+imp_total = imp.sum()
+share_pct = (imp / imp_total * 100).round(2) if imp_total > 0 else pd.Series(0.0, index=imp.index)
+imp_table = pd.DataFrame({"importance": imp, "share_pct": share_pct})
 perm = permutation_importance(fitted, X_test, y_test, n_repeats=10,
                               random_state=RANDOM_STATE, scoring="f1", n_jobs=-1)
 perm_table = pd.DataFrame({"mean_importance": perm.importances_mean, "std": perm.importances_std},
@@ -324,7 +337,9 @@ metrics = {
                "scikit-learn": __import__("sklearn").__version__,
                "scipy": __import__("scipy").__version__, "joblib": joblib.__version__},
   "data_sha256": DATA_SHA256, "model_sha256": MODEL_SHA256, "random_state": RANDOM_STATE,
-  "data": {"rows_raw": 1000, "rows_labelled": 950, "approved": 298, "rejected": 652,
+  "data": {"rows_raw": int(len(df_raw)), "rows_labelled": int(len(df)),
+           "approved": int((df["Loan_Approved"] == 1).sum()),
+           "rejected": int((df["Loan_Approved"] == 0).sum()),
            "train_n": int(len(X_train)), "test_n": int(len(X_test)),
            "train_approval_rate": _f(y_train.mean()), "test_approval_rate": _f(y_test.mean())},
   "correlations_with_target": {k: _f(v) for k, v in target_corr.items()},
