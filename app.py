@@ -1491,7 +1491,7 @@ with tab_predict:
                     help="Urban, Semiurban or Rural.")
 
         submitted = st.form_submit_button(
-            "Predict approval", type="primary", use_container_width=True)
+            "Predict approval", type="primary", width="stretch")
 
     if submitted:
         values = {

@@ -7,27 +7,27 @@ name = "loansense-ai"
 version = "0.1.0"
 description = "Demonstration / portfolio prototype for loan-approval prediction on a small (possibly synthetic) dataset"
 readme = "README.md"
-requires-python = ">=3.11,<3.12"
+requires-python = ">=3.11,<3.15"
 license = { text = "MIT" }
 authors = [
     { name = "Naman Kumar Agrawal" },
 ]
 dependencies = [
-    "numpy==2.2.6",
-    "pandas==2.3.3",
+    "numpy==2.4.3",
+    "pandas==3.0.2",
     "scikit-learn==1.8.0",
-    "scipy==1.16.3",
-    "joblib==1.5.2",
-    "streamlit==1.51.0",
-    "plotly==5.24.1",
+    "scipy==1.17.1",
+    "joblib==1.5.3",
+    "streamlit==1.68.0",
+    "plotly==6.3.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "matplotlib==3.10.7",
+    "matplotlib==3.10.9",
     "seaborn==0.13.2",
     "jupyter==1.1.1",
-    "ipykernel==6.29.5",
+    "ipykernel==7.3.0",
 ]
 
 [tool.setuptools]
