@@ -1128,8 +1128,8 @@ def _load_model_cached(model_hash, model_mtime):
     features = list(getattr(loaded, "feature_names_in_", []))
     if features and features != MODEL_FEATURES:
         raise ValueError("Loaded model expects different input features")
-    # B3 (Round 2): the final estimator must be the expected
-    # GradientBoostingClassifier — fail closed on a wrong-model file.
+    # B3 (Round 2): the final estimator must be the class recorded for
+    # metrics.json's selected_model — fail closed on a wrong-model file.
     # This catches an accidental substitute, not a targeted one (a
     # crafted substitute passes every check here; see MODEL_CARD.md
     # "Accepted residual (B3)").

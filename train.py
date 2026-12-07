@@ -3,9 +3,9 @@
 
 Same 80/20 stratified split (random_state=42), CV-based model selection,
 out-of-fold 5:1-cost threshold rule and single test evaluation as
-project.ipynb. Since 2026-12-07 it also adds missing-value indicators for
-Credit_Score / DTI_Ratio and an Extra Trees candidate; the notebook does not
-have those yet, so train.py (not the notebook) produces the shipped model.
+project.ipynb, including the Credit_Score / DTI_Ratio missing-value
+indicators and the Extra Trees candidate. Both produce the same
+loan_model.joblib (same SHA-256) and metrics.json.
 
 Usage (from the repo root, in the project venv):
     python train.py

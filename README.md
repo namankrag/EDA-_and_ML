@@ -156,7 +156,7 @@ streamlit run app.py                   # http://localhost:8501
 
 Retrain with `python train.py` (a few minutes; writes `loan_model.joblib` and `metrics.json`). The app checks the model file against `model_sha256` in `metrics.json` and refuses to load a mismatched model, so always commit the two files together.
 
-`project.ipynb` holds the full analysis notebook. It does not yet include the missing-value flags or the Extra Trees candidate, so `train.py`, not the notebook, produces the shipped model.
+`project.ipynb` holds the full analysis notebook (EDA, all 15 chart images in `assets/`, model selection and the write-up). It uses the same pipeline as `train.py` and produces the same `loan_model.joblib` and `metrics.json`; `train.py` is the faster way to retrain without the charts.
 
 ---
 
@@ -210,7 +210,7 @@ The app needs, next to `app.py`: `loan_model.joblib`, `metrics.json`, `loan_appr
 ├── loan_model.joblib       # Fitted pipeline (preprocessing + Extra Trees)
 ├── metrics.json            # Every reported number; the app's single source of truth
 ├── loan_approval_data.csv  # 5,000 rows, origin unknown
-├── project.ipynb           # Analysis notebook (pre-2026-12-07 pipeline)
+├── project.ipynb           # Analysis notebook (same pipeline as train.py)
 ├── assets/                 # style.css (app styling) + notebook chart images
 ├── .streamlit/config.toml  # Dark theme
 ├── requirements*.txt, requirements.lock, pyproject.toml, runtime.txt, .python-version
