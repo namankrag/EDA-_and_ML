@@ -152,7 +152,7 @@ h4 { font-size: 15px; line-height: 1.4; }
   font-size: 12px !important;
   line-height: 1.5;
 }
-[data-testid="stCaptionContainer"] p { color: var(--text-muted); max-width: 72ch; }
+[data-testid="stCaptionContainer"] p { color: var(--text-muted); max-width: none; }
 
 /* Inline code + code blocks: mono, dark, bordered. Never light. */
 code, [data-testid="stMarkdownContainer"] code {
