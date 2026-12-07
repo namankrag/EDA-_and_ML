@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Reproducible training script for the Loan Approval Prediction project (Wave A1).
 
-Mirrors project.ipynb exactly: same 80/20 stratified split (random_state=42),
-same preprocessing, same widened GridSearchCV grids, same CV-based model
-selection, same out-of-fold 5:1-cost threshold rule, same single test evaluation.
+Same 80/20 stratified split (random_state=42), CV-based model selection,
+out-of-fold 5:1-cost threshold rule and single test evaluation as
+project.ipynb. Since 2026-12-07 it also adds missing-value indicators for
+Credit_Score / DTI_Ratio and an Extra Trees candidate; the notebook does not
+have those yet, so train.py (not the notebook) produces the shipped model.
 
 Usage (from the repo root, in the project venv):
     python train.py
@@ -22,8 +24,9 @@ from scipy.stats import norm
 from sklearn.calibration import calibration_curve
 from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
-from sklearn.impute import SimpleImputer
+from sklearn.ensemble import (ExtraTreesClassifier, GradientBoostingClassifier,
+                              RandomForestClassifier)
+from sklearn.impute import MissingIndicator, SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, average_precision_score,
@@ -45,7 +48,7 @@ BASE = Path(__file__).resolve().parent
 # Pinned to the committed run date (2026-11-27) so re-runs reproduce the
 # committed metrics.json byte-identically on any date; it records the
 # committed run, not a later re-run's calendar date (m-5, Wave 2).
-RUN_DATE = "2026-11-27"
+RUN_DATE = "2026-12-07"
 RANDOM_STATE = 42
 
 # ---------------------------------------------------------------- data
@@ -67,7 +70,12 @@ num_pipe = Pipeline([("impute", SimpleImputer(strategy="median")),
                      ("scale", StandardScaler())])
 cat_pipe = Pipeline([("impute", SimpleImputer(strategy="most_frequent")),
                      ("onehot", OneHotEncoder(drop="if_binary", handle_unknown="ignore"))])
-preprocess = ColumnTransformer([("num", num_pipe, num_cols), ("cat", cat_pipe, cat_cols)])
+# Missing Credit_Score / DTI_Ratio get a 0/1 flag: the median credit score
+# sits next to the 650 boundary, so without the flag an unknown score looks
+# borderline (out-of-fold error rate 7.9% on those rows vs 1.6% elsewhere).
+KEY_MISSING = ["Credit_Score", "DTI_Ratio"]
+preprocess = ColumnTransformer([("num", num_pipe, num_cols), ("cat", cat_pipe, cat_cols),
+                                ("miss", MissingIndicator(features="all"), KEY_MISSING)])
 cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
 SCORING = {"accuracy": "accuracy", "precision": "precision", "recall": "recall",
            "f1": "f1", "roc_auc": "roc_auc", "average_precision": "average_precision"}
@@ -87,7 +95,8 @@ def add_features(data):
     return data
 
 num_cols_fe = num_cols + ["Total_Income", "Loan_to_Income", "Loan_to_Collateral", "Monthly_Payment"]
-preprocess_fe = ColumnTransformer([("num", num_pipe, num_cols_fe), ("cat", cat_pipe, cat_cols)])
+preprocess_fe = ColumnTransformer([("num", num_pipe, num_cols_fe), ("cat", cat_pipe, cat_cols),
+                                   ("miss", MissingIndicator(features="all"), KEY_MISSING)])
 def fe_pipe(clf):
     return Pipeline([("add_features", FunctionTransformer(add_features, validate=False)),
                      ("prep", preprocess_fe), ("model", clf)])
@@ -101,6 +110,7 @@ models = {
     "SVM (rbf)": SVC(probability=True, random_state=RANDOM_STATE),
     "Random Forest": RandomForestClassifier(n_estimators=300, random_state=RANDOM_STATE),
     "Gradient Boosting": GradientBoostingClassifier(random_state=RANDOM_STATE),
+    "Extra Trees": ExtraTreesClassifier(n_estimators=500, random_state=RANDOM_STATE, n_jobs=-1),
 }
 baseline_cv, baseline_raw = {}, {}
 for name, clf in models.items():
@@ -149,6 +159,11 @@ grids = {
     "SVM (rbf)": (SVC(probability=True, random_state=RANDOM_STATE),
                   {"model__C": [0.1, 1, 10], "model__gamma": ["scale", "auto"]}),
     "Naive Bayes": (GaussianNB(), {"model__var_smoothing": [1e-9, 1e-8, 1e-7]}),
+    "Extra Trees": (ExtraTreesClassifier(random_state=RANDOM_STATE, n_jobs=-1),
+                    {"model__n_estimators": [300, 600],
+                     "model__max_features": ["sqrt", 0.3],
+                     "model__min_samples_leaf": [1, 2],
+                     "model__class_weight": [None, "balanced_subsample"]}),
 }
 tuned = {}
 for name, (clf, grid) in grids.items():

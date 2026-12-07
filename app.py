@@ -32,7 +32,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 import sklearn
 import streamlit as st
-from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.ensemble import (ExtraTreesClassifier, GradientBoostingClassifier,
+                              RandomForestClassifier)
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split
 from sklearn.naive_bayes import GaussianNB
@@ -126,6 +127,7 @@ ALLOWED_ESTIMATORS = {
     "Decision Tree": DecisionTreeClassifier,
     "Random Forest": RandomForestClassifier,
     "Gradient Boosting": GradientBoostingClassifier,
+    "Extra Trees": ExtraTreesClassifier,
     "Logistic Regression": LogisticRegression,
     "KNN": KNeighborsClassifier,
     "SVM (rbf)": SVC,
@@ -133,7 +135,8 @@ ALLOWED_ESTIMATORS = {
 }
 RUN_DATE = str(METRICS.get("run_date", ""))
 TRAIN_N = int(METRICS.get("data", {}).get("train_n", 0))
-if SELECTED_MODEL in ("Decision Tree", "Random Forest", "Gradient Boosting"):
+if SELECTED_MODEL in ("Decision Tree", "Random Forest", "Gradient Boosting",
+                      "Extra Trees"):
     IMP_TITLE = "Gini importance"
     IMP_AXIS = "Gini Importance (%)"
 elif SELECTED_MODEL == "Logistic Regression":
@@ -196,9 +199,13 @@ if _css_path.exists():
 # it), which is what makes fragment navigation move focus to it
 # without adding it to the Tab order. Do not rename the heading
 # without updating this href.
-st.markdown(
-    '<a href="#applicant-and-loan-details" class="skip-link">Skip to predictor</a>',
-    unsafe_allow_html=True)
+# Two views in one script: the landing page (default) and the working
+# model (?view=model). Plain links switch between them, so URLs are shareable.
+VIEW = "model" if st.query_params.get("view") == "model" else "home"
+if VIEW == "model":
+    st.markdown(
+        '<a href="#applicant-and-loan-details" class="skip-link">Skip to predictor</a>',
+        unsafe_allow_html=True)
 
 
 # ==============================================================================
@@ -244,6 +251,7 @@ FONT_DISPLAY = "Fraunces, Georgia, 'Times New Roman', serif"
 
 _MUTED_MODEL_COLORS = {
     "Gradient Boosting": "#6E9B9E",  # muted teal-grey
+    "Extra Trees": "#9AAE8A",        # muted sage-grey
     "Random Forest": "#7F9BB0",      # muted slate blue-grey
     "Decision Tree": "#B59A6B",      # muted warm tan
     "SVM (rbf)": "#A08CA0",          # dusty mauve-grey
@@ -256,6 +264,7 @@ MODEL_COLORS = {
     for name, color in _MUTED_MODEL_COLORS.items()
 }
 _DEFAULT_MODEL_ORDER = [
+    "Extra Trees",
     "Gradient Boosting",
     "Random Forest",
     "Decision Tree",
@@ -273,6 +282,7 @@ MODEL_ORDER = sorted(
 # Dash + width are the redundant encoding (charts draft, kept as-is).
 _MUTED_MODEL_LINE = {
     "Gradient Boosting": dict(dash="dashdot", width=2.0),
+    "Extra Trees": dict(dash="solid", width=2.0),
     "Random Forest": dict(dash="solid", width=2.25),
     "Decision Tree": dict(dash="dash", width=2.25),
     "SVM (rbf)": dict(dash="dashdot", width=2.0),
@@ -560,15 +570,20 @@ def threshold_figure(oof_rows, cutoff=0.5):
             x=xs, y=[float(r[key]) for r in rows],
             mode="lines+markers", name=name, line=line,
             marker=dict(size=6, line=dict(color=INK, width=0.75))))
+    # Label at the bottom: the curves run along the top of the plot.
     fig.add_vline(
         x=float(cutoff), line_dash="dash", line_color=ACCENT, line_width=1.5,
         annotation_text=f"Chosen cutoff {float(cutoff):.2f}",
-        annotation_position="top left",
+        annotation_position="bottom left",
         annotation_font=dict(family=FONT_FAMILY, size=12, color=INK_MUTED),
         annotation_bgcolor="rgba(0,0,0,0)")
+    # y axis starts just below the lowest score; from 0 the curves (all
+    # above ~0.75 on this run) were squashed into the top fifth.
+    y_lo = min((float(r[k]) for r in rows for k in ("precision", "recall", "f1")),
+               default=0.0)
     return style_fig(
         fig, height=380, x_title="Cutoff", y_title="Score",
-        x_range=[0.05, 0.95], y_range=[0, 1.05],
+        x_range=[0.02, 0.98], y_range=[max(0.0, np.floor(y_lo * 20) / 20 - 0.05), 1.02],
         hovermode="x unified")
 
 
@@ -624,28 +639,19 @@ def confusion_figure(tn, fp, fn, tp):
     y = ["Actual: Rejected", "Actual: Approved"]
     fig = go.Figure(data=go.Heatmap(
         z=z, x=x, y=y, colorscale=CONFUSION_SCALE, showscale=False))
-    annotations = [
-        dict(x=x[0], y=y[0],
-             text=f"<b>{tn}</b><br>"
-                  f"<span style='font-size:12px;color:#A3ABA6'>"
-                  f"True Negative</span>",
-             showarrow=False, font=dict(color=INK, size=16)),
-        dict(x=x[1], y=y[0],
-             text=f"<b>{fp}</b><br>"
-                  f"<span style='font-size:12px;color:#A3ABA6'>"
-                  f"False Positive</span>",
-             showarrow=False, font=dict(color=DANGER_TEXT, size=16)),
-        dict(x=x[0], y=y[1],
-             text=f"<b>{fn}</b><br>"
-                  f"<span style='font-size:12px;color:#A3ABA6'>"
-                  f"False Negative</span>",
-             showarrow=False, font=dict(color=DANGER_TEXT, size=16)),
-        dict(x=x[1], y=y[1],
-             text=f"<b>{tp}</b><br>"
-                  f"<span style='font-size:12px;color:#A3ABA6'>"
-                  f"True Positive</span>",
-             showarrow=False, font=dict(color=INK, size=16)),
-    ]
+    # Cells near the top of the scale are bright brass: light text on them
+    # was unreadable, so those cells get dark ink instead.
+    z_max = max(tn, fp, fn, tp) or 1
+    annotations = []
+    for (col, row, val, label, colour) in [
+            (0, 0, tn, "True Negative", INK), (1, 0, fp, "False Positive", DANGER_TEXT),
+            (0, 1, fn, "False Negative", DANGER_TEXT), (1, 1, tp, "True Positive", INK)]:
+        dark = val / z_max > 0.6
+        sub = "#3A3324" if dark else INK_SECONDARY
+        annotations.append(dict(
+            x=x[col], y=y[row],
+            text=f"<b>{val}</b><br><span style='font-size:12px;color:{sub}'>{label}</span>",
+            showarrow=False, font=dict(color="#141210" if dark else colour, size=16)))
     fig.update_layout(annotations=annotations)
     fig = style_fig(
         fig, height=300,
@@ -654,6 +660,159 @@ def confusion_figure(tn, fp, fn, tp):
     # below. style_fig does not set autorange, so restore it here.
     fig.update_yaxes(autorange="reversed")
     return fig
+
+
+def target_donut_figure(df):
+    """Approved vs rejected donut (shared by Overview and Explore tabs)."""
+    n = len(df)
+    target_counts = df["Loan_Approved"].value_counts().reset_index()
+    target_counts.columns = ["Status", "Count"]
+    target_counts["Pct"] = target_counts["Count"] / n * 100
+    target_counts["Label"] = target_counts.apply(
+        lambda r: (
+            f"{'Approved' if r['Status'] == 'Yes' else 'Rejected'} "
+            f"({r['Pct']:.1f}%, n={int(r['Count'])})"), axis=1)
+    colour_map = {
+        row["Label"]: (APPROVED if row["Status"] == "Yes" else REJECTED)
+        for _, row in target_counts.iterrows()
+    }
+    fig = px.pie(
+        target_counts, names="Label", values="Count",
+        color="Label", color_discrete_map=colour_map, hole=0.60)
+    # Fix B (2026-11-28): full labels live in the vertical legend below;
+    # wedges carry only the percentage (outside labels were clipped).
+    fig.update_traces(
+        textposition='inside', textinfo='percent',
+        textfont=dict(size=13, color=INK),
+        marker=dict(line=dict(color='#101418', width=2)))
+    fig = style_fig(fig, height=350, legend="below")
+    fig.update_layout(
+        margin=dict(t=16, b=96, l=20, r=20),
+        legend=dict(
+            orientation="v", yanchor="top", y=-0.08,
+            xanchor="center", x=0.5,
+            font=dict(family=FONT_FAMILY, size=12, color=INK_SECONDARY),
+            bgcolor="rgba(0,0,0,0)", borderwidth=0))
+    return fig
+
+
+def credit_dti_scatter_figure(df):
+    """Credit score vs DTI by outcome, with the 650 / 0.40 lines."""
+    fig = px.scatter(
+        df, x="Credit_Score", y="DTI_Ratio",
+        color="Loan_Approved",
+        color_discrete_map={"Yes": APPROVED, "No": REJECTED},
+        opacity=0.85,
+        hover_data=["Applicant_Income", "Loan_Amount", "Employment_Status"],
+        labels={"Loan_Approved": "Approved",
+                "Credit_Score": "Credit Score (FICO)",
+                "DTI_Ratio": "Debt-to-Income (DTI)"})
+    for kind, val, text, pos in [
+            ("v", CREDIT_CUTOFF, f"Min Score: {CREDIT_CUTOFF}", "top left"),
+            ("h", DTI_CUTOFF, f"Max DTI: {DTI_CUTOFF:.2f}", "bottom right")]:
+        (fig.add_vline if kind == "v" else fig.add_hline)(
+            val, line_dash="dash", line_color=ACCENT, line_width=1.5,
+            annotation_text=text, annotation_position=pos,
+            annotation_font_color=INK, annotation_font_size=12)
+    # Fix B (2026-11-28): legend pushed below the x-axis title.
+    fig = style_fig(
+        fig, height=350, showgrid_x=True,
+        margin=dict(t=16, b=110, l=20, r=20))
+    fig.update_layout(
+        legend=dict(
+            orientation="h", yanchor="top", y=-0.28,
+            xanchor="center", x=0.5,
+            font=dict(family=FONT_FAMILY, size=12, color=INK_SECONDARY),
+            bgcolor="rgba(0,0,0,0)", borderwidth=0,
+            itemwidth=30, tracegroupgap=4))
+    return fig
+
+
+def missingness_figure(raw):
+    """Rows missing per column (raw file, before dropping unlabelled rows)."""
+    miss = raw.isna().sum()
+    miss = miss[miss > 0].sort_values(ascending=False)
+    miss_df = pd.DataFrame({"Column": miss.index, "Rows missing": miss.values})
+    fig = px.bar(miss_df, x="Column", y="Rows missing", text="Rows missing",
+                 color="Rows missing", color_continuous_scale=SEQUENTIAL_SCALE)
+    fig.update_traces(textposition="outside",
+                      textfont=dict(size=12, color=INK))
+    fig.update_layout(coloraxis_showscale=False)
+    fig.update_xaxes(tickangle=-45)
+    return style_fig(fig, height=360, legend="none")
+
+
+def correlation_heatmap_figure(corr_matrix):
+    """Correlation heatmap. Fix B (2026-11-28): no in-cell text (vanished
+    at 390 px); colour + colourbar carry it, exact value on hover."""
+    fig = px.imshow(
+        corr_matrix, text_auto=False, aspect="auto",
+        color_continuous_scale=DIVERGING_SCALE, zmin=-1, zmax=1)
+    fig.update_layout(coloraxis_colorbar=dict(
+        title="Correlation",
+        title_font=dict(size=12, color=INK_SECONDARY),
+        tickfont=dict(size=12, color=INK_SECONDARY)))
+    return style_fig(fig, height=500, legend="none")
+
+
+def outcome_violin_figure(df, col, title):
+    """One feature's distribution, approved vs rejected."""
+    plot_df = df.assign(Outcome=df["Loan_Approved"].map(
+        {"Yes": "Approved", "No": "Rejected"}))
+    fig = px.violin(
+        plot_df, x="Outcome", y=col, color="Outcome",
+        color_discrete_map={"Approved": APPROVED, "Rejected": REJECTED},
+        box=True, points=False, title=title)
+    fig.update_traces(selector=dict(name="Approved"),
+                      fillcolor=APPROVED_FILL, line=dict(color=APPROVED))
+    fig.update_traces(selector=dict(name="Rejected"),
+                      fillcolor=REJECTED_FILL, line=dict(color=REJECTED))
+    return style_fig(fig, height=320, legend="none",
+                     margin=dict(t=40, b=20, l=20, r=20))
+
+
+# (column, bin edges, labels, title) for the approval-by-band charts.
+BAND_SPECS = [
+    ("Credit_Score", [550, 600, 650, 700, 750, 800],
+     ["550–599", "600–649", "650–699", "700–749", "750–799"],
+     "Credit Score bands"),
+    ("DTI_Ratio", [0.10, 0.20, 0.30, 0.40, 0.50, 0.61],
+     ["0.10–0.19", "0.20–0.29", "0.30–0.39", "0.40–0.49", "0.50–0.60"],
+     "DTI bands"),
+]
+
+
+def band_figure(df, col, bins, labels, title):
+    """Approval rate (%) per band with n on each bar."""
+    bf = _band_frame(df, col, bins, labels)
+    fig = px.bar(
+        bf, x="Band", y="Approval_Rate",
+        text=bf.apply(
+            lambda r: f"{r['Approval_Rate']:.0f}% (n={int(r['N'])})", axis=1),
+        color="Approval_Rate", color_continuous_scale=SEQUENTIAL_SCALE,
+        title=title)
+    fig.update_traces(textposition="outside",
+                      textfont=dict(size=12, color=INK))
+    fig.update_layout(coloraxis_showscale=False)
+    return style_fig(fig, height=340, legend="none",
+                     margin=dict(t=40, b=20, l=20, r=20),
+                     y_range=[0, 115], y_title="Approval rate (%)")
+
+
+def model_comparison_figure(baseline_cv):
+    """5-fold CV F1 and ROC-AUC per baseline model (train only)."""
+    names = sorted(baseline_cv, key=lambda n: baseline_cv[n]["f1"]["mean"])
+    fig = go.Figure()
+    for metric, label, color in [("roc_auc", "ROC-AUC", INK_MUTED),
+                                 ("f1", "F1", ACCENT)]:
+        fig.add_trace(go.Bar(
+            y=names, x=[float(baseline_cv[n][metric]["mean"]) for n in names],
+            name=label, orientation="h", marker_color=color,
+            hovertemplate="%{y}: %{x:.3f}<extra>" + label + "</extra>"))
+    fig.update_layout(barmode="group", bargap=0.25)
+    return style_fig(
+        fig, height=420, x_title="5-fold CV score, training set (mean)",
+        x_range=[0, 1.02], margin=dict(t=16, b=72, l=150, r=20))
 
 
 def clean_feature_name(raw_name):
@@ -1270,18 +1429,235 @@ for _k, _v in PRESETS["Enter your own values"].items():
 
 
 # ==============================================================================
+# 4b. LANDING PAGE (default view) — project story + every report figure.
+# Charts reuse the §2 builders; numbers come from metrics.json or the data.
+# Ends with st.stop(), so nothing below (the working model) runs here.
+# ==============================================================================
+def _nav(links, cta_label, cta_href):
+    """Top bar: brand left, section links, one action top-right."""
+    items = "".join(f'<a href="{h}" target="_self">{t}</a>' for t, h in links)
+    st.markdown(
+        '<nav class="lp-nav" aria-label="Main">'
+        '<a class="lp-brand" href="?" target="_self">'
+        '<span class="lp-mark">L</span>LoanSense</a>'
+        f'<div class="lp-links">{items}</div>'
+        f'<a class="lp-cta" href="{cta_href}" target="_self">{cta_label}</a>'
+        '</nav>', unsafe_allow_html=True)
+
+
+def _section(anchor, number, title, lede):
+    st.markdown(
+        f'<section id="{anchor}" class="lp-section">'
+        f'<p class="lp-kicker">{number}</p><h2>{title}</h2>'
+        f'<p class="lp-section-lede">{lede}</p></section>',
+        unsafe_allow_html=True)
+
+
+def _card(title, caption, fig):
+    with st.container(border=True):
+        st.markdown(f"#### {title}")
+        st.caption(caption)
+        st.plotly_chart(fig, width="stretch", key=f"lp_{title}")
+
+
+if VIEW == "home":
+    _data = METRICS.get("data", {})
+    _rows_raw = int(_data.get("rows_raw", len(raw_df)))
+    _nav([("Data", "#the-data"), ("Drivers", "#drivers"),
+          ("Models", "#models"), ("Results", "#results")],
+         "Try the model", "?view=model")
+
+    # Hero product card: the three example applicants from the Predict tab,
+    # scored live by the loaded model at the default cutoff (real UI, real
+    # numbers; a row is skipped if scoring fails).
+    _PRESET_FIELDS = {
+        "f_age": "Age", "f_gender": "Gender", "f_marital": "Marital_Status",
+        "f_dependents": "Dependents", "f_education": "Education_Level",
+        "f_employment": "Employment_Status", "f_employer": "Employer_Category",
+        "f_area": "Property_Area", "f_income": "Applicant_Income",
+        "f_co_income": "Coapplicant_Income", "f_savings": "Savings",
+        "f_collateral": "Collateral_Value", "f_credit": "Credit_Score",
+        "f_dti": "DTI_Ratio", "f_existing_loans": "Existing_Loans",
+        "f_loan_amount": "Loan_Amount", "f_loan_term": "Loan_Term",
+        "f_purpose": "Loan_Purpose",
+    }
+    _rows_html = ""
+    for _pname, _preset in list(PRESETS.items())[1:]:
+        _vals = {_PRESET_FIELDS[k]: v for k, v in _preset.items()}
+        _p = _counterfactual_prob(model, _vals, {})
+        if _p is None:
+            continue
+        _ok = _p >= DEFAULT_THRESHOLD
+        _rows_html += (
+            '<div class="lp-app-row">'
+            f'<div class="lp-app-who"><strong>{_pname.split(" — ")[0]}</strong>'
+            f'<span>Credit {_vals["Credit_Score"]} · DTI {_vals["DTI_Ratio"]:.2f}'
+            # &#36; not "$": two dollar signs in st.markdown render as LaTeX
+            f' · &#36;{_vals["Applicant_Income"]:,}/mo · loan &#36;{_vals["Loan_Amount"]:,}</span></div>'
+            f'<div class="lp-app-bar"><i style="width:{max(_p, 0.02):.0%}"></i></div>'
+            f'<b class="lp-app-p">{_p:.0%}</b>'
+            f'<span class="lp-chip {"is-yes" if _ok else "is-no"}">'
+            f'{"Approved" if _ok else "Declined"}</span></div>')
+
+    st.markdown(f"""
+<header class="lp-hero">
+<div class="lp-hero-copy">
+<p class="lp-kicker"><span class="lp-dot"></span>Loan-approval model · {SELECTED_MODEL}</p>
+<h1 class="lp-title">Loan-approval model, <em>{CM_ACCURACY:.0%} accurate</em> on unseen applications</h1>
+<p class="lp-lede">Enter an applicant's income, credit score and loan, and get an approval
+probability. Trained on {n_labelled:,} past decisions, tested once on {_CM_N:,} it never saw.</p>
+<div class="lp-actions">
+<a class="lp-btn lp-btn-primary" href="?view=model" target="_self">Try the model</a>
+<a class="lp-btn" href="#the-data" target="_self">See the findings</a>
+</div>
+<div class="lp-proof">
+<div><strong>{CM_F1:.3f}</strong><span>test F1</span></div>
+<div><strong>{TEST['roc_auc']:.4f}</strong><span>test ROC-AUC</span></div>
+<div><strong>{CM_PRECISION:.1%}</strong><span>precision on approvals</span></div>
+</div>
+</div>
+<div class="lp-app" aria-label="Example applications scored by the model">
+<div class="lp-app-top"><strong>Scored applications</strong>
+<span class="lp-live"><span class="lp-dot"></span>live model</span></div>
+{_rows_html}
+<div class="lp-app-foot">Approval cutoff {DEFAULT_THRESHOLD:.2f} · scored on page load</div>
+</div>
+</header>""", unsafe_allow_html=True)
+
+    st.markdown(f"""
+<section class="lp-section lp-section-tight">
+<p class="lp-kicker">How it was built</p>
+<h2>A five-step pipeline</h2>
+<div class="lp-steps">
+<div><b>01</b><strong>Explore the data</strong><span>Balance, gaps and correlations</span></div>
+<div><b>02</b><strong>Compare {len(METRICS.get("tuned", {}))} models</strong><span>5-fold cross-validation</span></div>
+<div><b>03</b><strong>Tune the best</strong><span>Grid search on F1</span></div>
+<div><b>04</b><strong>Set the cutoff</strong><span>{DEFAULT_THRESHOLD:.2f}, from out-of-fold data</span></div>
+<div><b>05</b><strong>Test once</strong><span>{_CM_N:,} held-out applications</span></div>
+</div>
+</section>""", unsafe_allow_html=True)
+
+    if not DATA_EMPTY:
+        _section("the-data", "01 · The data",
+                 f"{n_labelled:,} labelled applications",
+                 f"From {_rows_raw:,} rows; those without an outcome are dropped, "
+                 "other gaps are filled inside the pipeline.")
+        _c1, _c2 = st.columns([1, 1.4], gap="large")
+        with _c1:
+            _card("Approved vs rejected",
+                  f"{approval_rate:.1f}% approved: imbalanced but not extreme, "
+                  "so F1 and ROC-AUC are reported along with accuracy.",
+                  target_donut_figure(clean_df))
+        with _c2:
+            _miss = raw_df.isna().sum()[lambda s: s > 0]
+            _card("Missing values per column",
+                  f"{_miss.min()}–{_miss.max()} rows missing in every column, "
+                  "so imputation touches most rows.",
+                  missingness_figure(raw_df))
+
+        _section("drivers", "02 · What drives approval",
+                 "Credit score and DTI decide most cases",
+                 f"Credit Score (r = {CORRELATIONS.get('Credit_Score', 0):+.2f}) "
+                 f"and DTI Ratio (r = {CORRELATIONS.get('DTI_Ratio', 0):+.2f}) "
+                 "are the only inputs that correlate materially with approval.")
+        _card("Correlation heat-map",
+              "Numeric inputs only. Hover a cell for the exact value.",
+              correlation_heatmap_figure(_corr_matrix(
+                  clean_df, cache_key=(METRICS.get("data_sha256"), len(clean_df)))))
+        with st.container(border=True):
+            st.markdown("#### Credit Score and DTI, approved vs rejected")
+            st.caption("Approved applicants score higher and borrow less "
+                       "relative to income, but the distributions overlap.")
+            for (_col, _t), _ax in zip([("Credit_Score", "Credit Score"),
+                                        ("DTI_Ratio", "DTI Ratio")],
+                                       st.columns(2)):
+                with _ax:
+                    st.plotly_chart(outcome_violin_figure(clean_df, _col, _t),
+                                    width="stretch", key=f"lp_violin_{_col}")
+        _in_rate = BOUNDARY.get("approval_rate_inside")
+        _card(f"The {CREDIT_CUTOFF} / {DTI_CUTOFF:.2f} rectangle",
+              (f"{_in_rate:.1%} of applications inside the rectangle are "
+               f"approved, vs {BOUNDARY.get('approval_rate_outside', 0):.1%} "
+               "outside. A strong pattern, not a hard rule.")
+              if _in_rate is not None else
+              "Approvals cluster at high credit score and low DTI.",
+              credit_dti_scatter_figure(clean_df))
+        with st.container(border=True):
+            st.markdown("#### Approval rate by band")
+            st.caption(f"A step, not a slope: almost no approvals below "
+                       f"{CREDIT_CUTOFF} or at DTI {DTI_CUTOFF:.2f} and above.")
+            for _spec, _ax in zip(BAND_SPECS, st.columns(2)):
+                with _ax:
+                    st.plotly_chart(band_figure(clean_df, *_spec),
+                                    width="stretch", key=f"lp_band_{_spec[0]}")
+
+    _section("models", "03 · Choosing a model",
+             f"{len(METRICS.get('tuned', {}))} classifiers compared",
+             f"Cross-validated on {TRAIN_N:,} training rows, then tuned. "
+             f"{SELECTED_MODEL} had the best tuned F1 "
+             f"({METRICS.get('selected_model_best_cv_f1', 0):.4f}).")
+    _c1, _c2 = st.columns(2, gap="large")
+    with _c1:
+        _card("Baseline comparison",
+              "5-fold CV F1 and ROC-AUC on the training set, before tuning.",
+              model_comparison_figure(METRICS.get("baseline_cv", {})))
+    with _c2:
+        _card("ROC curves — tuned models",
+              "Held-out test set. Higher and further left is better.",
+              _curve_fig(METRICS["curves"]["roc"], "roc"))
+
+    _section("results", "04 · The final model",
+             f"Results on {_CM_N:,} held-out applications",
+             f"The cutoff ({TEST['threshold']:.2f}) was fixed on training data "
+             "first, so the test set was used exactly once.")
+    _c1, _c2 = st.columns(2, gap="large")
+    with _c1:
+        _card(f"Confusion matrix (cutoff {TEST['threshold']:.2f})",
+              f"{_CM_FP} false approvals and {_CM_FN} missed approvals. "
+              f"Precision {CM_PRECISION:.1%}, recall {CM_RECALL:.1%}.",
+              confusion_figure(_CM_TN, _CM_FP, _CM_FN, _CM_TP))
+    with _c2:
+        _card("Choosing the cutoff",
+              "Precision, recall and F1 by cutoff on out-of-fold training "
+              "predictions. Higher cutoff: fewer false approvals, more misses.",
+              threshold_figure(pd.DataFrame(METRICS["threshold"]["oof_table"]),
+                               cutoff=DEFAULT_THRESHOLD))
+
+    st.markdown("""
+<div class="lp-final">
+<div><h2>Score an applicant yourself</h2>
+<p>Enter income, credit score and loan details; see the verdict and what would change it.</p></div>
+<a class="lp-btn lp-btn-primary" href="?view=model" target="_self">Try the model</a>
+</div>
+<footer class="lp-footer">
+<span>LoanSense · demo only: data of unknown origin, uncalibrated probabilities, no fairness check. Not lending advice.</span>
+<a href="https://github.com/namankrag/EDA-_and_ML" target="_blank" rel="noopener">Source on GitHub</a>
+</footer>""", unsafe_allow_html=True)
+    st.stop()
+
+
+# ==============================================================================
 # 5. HERO (plain header — no banner, no gradient) + CONTROL STRIP
 # ==============================================================================
 # The sidebar is removed as a control surface (layout §3.2): presets move
 # to the top of Tab 1, the cutoff moves to the strip below (it drives
 # Tabs 1 and 3, so it must not hide behind a hamburger on mobile), and
 # the model facts move to the Tab 3 header.
-st.title("LoanSense — Loan-approval prediction demo")
-st.write(
-    f"See how a tuned {SELECTED_MODEL} model reproduces past "
-    f"loan-approval decisions on {n_labelled:,} labelled applications. A demo, not a "
-    "lending decision — it says nothing about whether a loan will be repaid."
-)
+_nav([], "← Back to overview", "?")
+st.markdown(f"""
+<header class="mp-head">
+<div>
+<p class="lp-kicker"><span class="lp-dot"></span>Working model · tuned {SELECTED_MODEL}</p>
+<h1 class="mp-title">Score a loan application</h1>
+<p class="mp-lede">Enter the applicant and loan, get an approval probability and what would change it.
+The model reproduces {n_labelled:,} past decisions; it says nothing about repayment.</p>
+</div>
+<div class="mp-stats">
+<div><strong>{CM_ACCURACY:.1%}</strong><span>test accuracy</span></div>
+<div><strong>{CM_F1:.3f}</strong><span>test F1</span></div>
+<div><strong>{TEST['roc_auc']:.4f}</strong><span>ROC-AUC</span></div>
+</div>
+</header>""", unsafe_allow_html=True)
 st.caption(
     "Demo only. The data is small and its origin is unknown, the "
     "probabilities are uncalibrated, and no fairness check has been run. "
@@ -1351,542 +1727,560 @@ with tab_predict:
         unsafe_allow_html=True)
     st.caption("Enter the applicant and loan details, then predict.")
 
-    st.markdown("#### Start from an example applicant")
-    # Fix A (2026-11-28): no index= alongside key= here either — once
-    # a preset has been chosen, session state holds "preset_select",
-    # and passing index= too triggers the same default-value warning.
-    # Seed the key first; the widget then reads its value from it.
-    if "preset_select" not in st.session_state:
-        st.session_state["preset_select"] = list(PRESETS.keys())[0]
-    preset = st.selectbox(
-        "Example applicant",
-        list(PRESETS.keys()),
-        key="preset_select",
-        on_change=_apply_preset,
-        help="Fills in the whole form. Choose \"Enter your own values\" "
-             "to enter your own values.",
-    )
-    st.caption("Pick one to fill in the form — you can change any field "
-               "after. Presets are examples, not real people; choosing one "
-               "replaces the form values and clears the previous result.")
+    # Form left, result right: the verdict appears beside the button
+    # that produces it instead of below the whole form.
+    _form_col, _result_col = st.columns([1.15, 1], gap="large")
+    with _form_col:
+        st.markdown("#### Start from an example applicant")
+        # Fix A (2026-11-28): no index= alongside key= here either — once
+        # a preset has been chosen, session state holds "preset_select",
+        # and passing index= too triggers the same default-value warning.
+        # Seed the key first; the widget then reads its value from it.
+        if "preset_select" not in st.session_state:
+            st.session_state["preset_select"] = list(PRESETS.keys())[0]
+        preset = st.selectbox(
+            "Example applicant",
+            list(PRESETS.keys()),
+            key="preset_select",
+            on_change=_apply_preset,
+            help="Fills in the whole form. Choose \"Enter your own values\" "
+                 "to enter your own values.",
+        )
+        st.caption("Pick one to fill in the form — you can change any field "
+                   "after. Presets are examples, not real people; choosing one "
+                   "replaces the form values and clears the previous result.")
 
-    # Employer options follow employment, so contradictory combos cannot
-    # be selected (m43); cross-field warnings are also shown on submit.
-    _employment_now = st.session_state.get("f_employment", "Salaried")
-    if _employment_now == "Unemployed":
-        employer_options = ["Unemployed"]
-    else:
-        employer_options = ["Private", "Government", "MNC", "Business"]
-
-    # Form regrouped into 4 steps, in the applicant's decision order
-    # (layout §4.1). Every field, widget type, bound, step, and f_*
-    # session-state key is unchanged — only grouping, order and headings
-    # change. No live summary inside the form: widgets in st.form do not
-    # write to session_state until submit.
-    with st.form("predictor_form"):
-        # Step 1 — the request. What is being asked for.
-        with st.container(border=True):
-            st.markdown("#### 1 · The loan requested")
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                loan_amount = st.number_input(
-                    "Loan Amount ($)", 1000, 39995,
-                    step=1000, key="f_loan_amount",
-                    help="Dollars. Training range 1,015–39,995.")
-            with c2:
-                loan_term = select_with_default(
-                    "Loan term (months)", [12, 24, 36, 48, 60, 72, 84],
-                    "f_loan_term", 48,
-                    help="Months. Training range 12–84.")
-            with c3:
-                purpose = select_with_default(
-                    "Loan Purpose",
-                    ["Personal", "Car", "Business", "Education", "Home"],
-                    "f_purpose", "Personal",
-                    help="What the loan is for.")
-
-        # Step 2 — can it be repaid? Income, obligations, buffer.
-        with st.container(border=True):
-            st.markdown("#### 2 · Income and existing obligations")
-            c1, c2 = st.columns(2)
-            with c1:
-                income = st.number_input(
-                    "Applicant's monthly income ($)", 0, 19988,
-                    step=500, key="f_income",
-                    help="Dollars per month. Training range 2,009–19,988.")
-                co_income = st.number_input(
-                    "Coapplicant Monthly Income ($)", 0, 9996,
-                    step=500, key="f_co_income",
-                    help="Dollars per month. Training range 1–9,996.")
-                savings = st.number_input(
-                    "Savings Balance ($)", 0, 19996,
-                    step=1000, key="f_savings",
-                    help="Dollars. Training range 65–19,996.")
-            with c2:
-                existing_loans = st.number_input(
-                    "Existing loans", 0, 4,
-                    key="f_existing_loans",
-                    help="Count. Training range 0–4.")
-                collateral = st.number_input(
-                    "Collateral Value ($)", 0, 49954,
-                    step=2500, key="f_collateral",
-                    help="Dollars. Training range 36–49,954.")
-
-        # Step 3 — credit history. The two key drivers, full width.
-        with st.container(border=True):
-            st.markdown("#### 3 · Credit history")
-            credit_score = st.slider(
-                "Credit Score (FICO)", 550, 799,
-                key="f_credit",
-                help=f"Credit score matters most here. In this data, "
-                     f"scores of {CREDIT_CUTOFF} or above were approved "
-                     "far more often.")
-            dti = st.slider(
-                "Debt-to-Income (DTI) Ratio", 0.10, 0.60,
-                step=0.01, key="f_dti",
-                help=f"DTI matters most here. In this data, approvals "
-                     f"concentrate at DTI {DTI_CUTOFF:.2f} or below. The "
-                     "dataset does not define how DTI was calculated.")
-            st.caption(
-                "Approval concentrates where Credit Score is 650 or above "
-                "and DTI is 0.40 or below — see \"Explore the data\".")
-
-        # Step 4 — about the applicant. Lowest decision weight, last.
-        with st.container(border=True):
-            st.markdown("#### 4 · About the applicant")
-            c1, c2 = st.columns(2)
-            with c1:
-                age = st.number_input(
-                    "Applicant Age", 21, 59,
-                    key="f_age",
-                    help="Years. Training range 21–59.")
-                gender = select_with_default(
-                    "Gender", ["Male", "Female"], "f_gender", "Male",
-                    help="Male or Female, as recorded in the data.")
-                marital = select_with_default(
-                    "Marital Status", ["Married", "Single"], "f_marital",
-                    "Married", help="Married or Single.")
-                dependents = st.number_input(
-                    "Number of dependents", 0, 3,
-                    key="f_dependents",
-                    help="Count. Training range 0–3.")
-            with c2:
-                education = select_with_default(
-                    "Education Level", ["Graduate", "Not Graduate"],
-                    "f_education", "Graduate",
-                    help="Graduate or Not Graduate.")
-                employment = select_with_default(
-                    "Employment Status",
-                    ["Salaried", "Self-employed", "Contract", "Unemployed"],
-                    "f_employment", "Salaried",
-                    help="Salaried, Self-employed, Contract or Unemployed.")
-                employer = select_with_default(
-                    "Employer Category", employer_options,
-                    "f_employer", "Private",
-                    help="Follows Employment Status — an Unemployed "
-                         "applicant has no employer category.")
-                area = select_with_default(
-                    "Property Area", ["Urban", "Semiurban", "Rural"],
-                    "f_area", "Urban",
-                    help="Urban, Semiurban or Rural.")
-
-        submitted = st.form_submit_button(
-            "Predict approval", type="primary", width="stretch")
-
-    if submitted:
-        values = {
-            "Applicant_Income": income, "Coapplicant_Income": co_income,
-            "Employment_Status": employment, "Age": age,
-            "Marital_Status": marital, "Dependents": dependents,
-            "Credit_Score": credit_score, "Existing_Loans": existing_loans,
-            "DTI_Ratio": dti, "Savings": savings,
-            "Collateral_Value": collateral, "Loan_Amount": loan_amount,
-            "Loan_Term": loan_term, "Loan_Purpose": purpose,
-            "Property_Area": area, "Education_Level": education,
-            "Gender": gender, "Employer_Category": employer,
-        }
-        # Warnings are stored, not rendered here: they are shown in the
-        # results section (§5, layout §4.2), directly above the verdict,
-        # so a user who scrolls to the verdict cannot miss that it is
-        # unreliable. Cleared by _apply_preset with the verdict.
-        _warnings = check_cross_field(values)
-        _ood = check_ood(values)
-        if _ood:
-            _warnings.append(
-                "Outside the training data — treat this result with "
-                "caution. The model was trained only on: "
-                + "; ".join(_ood) + ".")
-        st.session_state["last_warnings"] = _warnings
-        # Guarded inference (M19): validate columns, resolve the positive
-        # class from classes_, friendly error on failure.
-        try:
-            with st.spinner("Scoring application…"):
-                input_df = pd.DataFrame([values])
-                expected = list(getattr(model, "feature_names_in_", MODEL_FEATURES))
-                if list(input_df.columns) != expected:
-                    input_df = input_df.reindex(columns=expected)
-                if input_df.isna().any().any():
-                    raise ValueError("input has missing features")
-                pos_idx = _positive_class_index(model)
-                prob_approval = float(
-                    model.predict_proba(input_df)[0, pos_idx])
-            st.session_state["last_prediction"] = {
-                "prob": prob_approval, "threshold": float(threshold),
-                "values": values,
-            }
-        except Exception:
-            logger.exception("Prediction failed")
-            st.error(
-                "Prediction failed. Please check the inputs and try again.")
-            st.session_state.pop("last_prediction", None)
-
-    # Results, verdict first (layout §5.1): verdict -> probability ->
-    # drivers -> next steps -> details. No banner div: the verdict is
-    # plain text, so it is never colour-only.
-    st.divider()
-    st.markdown("### Result")
-    st.caption(
-        "Demo only. This is not underwriting advice, and nothing is saved.")
-
-    for _w in st.session_state.get("last_warnings", []):
-        st.warning(_w)
-
-    prediction = st.session_state.get("last_prediction")
-    if prediction is None:
-        # No verdict before the user predicts (m12).
-        st.info(
-            "Fill in the form and select Predict approval to see the result.")
-    else:
-        prob_approval = prediction["prob"]
-        # Fix A (2026-11-28): re-score at the CURRENT cutoff, not the
-        # cutoff stored when Predict was clicked. The stored probability
-        # does not change (the model is not re-run); only the verdict,
-        # gauge and caption follow the slider, so moving the cutoff
-        # after predicting updates the result immediately. Keep the
-        # stored threshold in step so a later rerun stays consistent.
-        pred_threshold = float(threshold)
-        if pred_threshold != prediction.get("threshold"):
-            st.session_state["last_prediction"]["threshold"] = pred_threshold
-        values = prediction["values"]
-        income = values["Applicant_Income"]
-        co_income = values["Coapplicant_Income"]
-        credit_score = values["Credit_Score"]
-        dti = values["DTI_Ratio"]
-        collateral = values["Collateral_Value"]
-        loan_amount = values["Loan_Amount"]
-        is_approved = prob_approval >= pred_threshold
-        # Cutoff-relative bands (M18): low-risk above cutoff + margin,
-        # conditional within the margin, declined below the cutoff.
-        low_risk_cut = min(pred_threshold + BAND_MARGIN, 0.95)
-
-        # 1 — Verdict, first and largest. Wording is copy.md §4; the
-        # "Text summary:" caption is kept (it restates probability,
-        # cutoff and band — the non-colour record of the verdict).
-        if is_approved and prob_approval >= low_risk_cut:
-            v_title = "Likely approved"
-            v_desc = (
-                f"The model gives this application a {prob_approval:.1%} "
-                f"chance of approval, well above the {pred_threshold:.0%} "
-                "cutoff.")
-        elif is_approved:
-            v_title = "Approved — but close to the cutoff"
-            v_desc = (
-                f"The model gives this application a {prob_approval:.1%} "
-                f"chance of approval. That is above the "
-                f"{pred_threshold:.0%} cutoff, but within 10 points of it, "
-                "so a small change could flip the result.")
+        # Employer options follow employment, so contradictory combos cannot
+        # be selected (m43); cross-field warnings are also shown on submit.
+        _employment_now = st.session_state.get("f_employment", "Salaried")
+        if _employment_now == "Unemployed":
+            employer_options = ["Unemployed"]
         else:
-            v_title = "Likely declined"
-            v_desc = (
-                f"The model gives this application a {prob_approval:.1%} "
-                f"chance of approval, below the {pred_threshold:.0%} "
-                "cutoff.")
-        st.markdown(f"## {v_title}")
-        st.write(v_desc)
-        st.caption(
-            "Text summary: " + v_title + " — approval probability "
-            f"{prob_approval:.1%}, cutoff {pred_threshold:.0%}, clear of "
-            f"the cutoff at {low_risk_cut:.0%} or above.")
+            employer_options = ["Private", "Government", "MNC", "Business"]
 
-        # Derived figures, computed exactly as before (m19).
-        tot_income = income + co_income
-        annual_income = max(tot_income * 12, 1)
-        lti_ratio = loan_amount / annual_income
-        # loan_amount min is 1000, so no dead else-branch (m19).
-        collat_coverage = (collateral / loan_amount) * 100
-
-        # 2 — Probability, in context. Gauge kept but demoted: smaller
-        # (340 -> 260 px) and beside the number, below the verdict.
-        _p1, _p2 = st.columns([1, 1])
-        with _p1:
-            st.metric(
-                "Approval probability", f"{prob_approval:.1%}",
-                delta=f"{(prob_approval - pred_threshold):+.1%} vs "
-                      f"{pred_threshold:.0%} cutoff")
-            st.caption(
-                f"Low-risk band starts at {low_risk_cut:.0%}. "
-                "Probabilities are uncalibrated.")
-        with _p2:
+        # Form regrouped into 4 steps, in the applicant's decision order
+        # (layout §4.1). Every field, widget type, bound, step, and f_*
+        # session-state key is unchanged — only grouping, order and headings
+        # change. No live summary inside the form: widgets in st.form do not
+        # write to session_state until submit.
+        with st.form("predictor_form"):
+            # Step 1 — the request. What is being asked for.
             with st.container(border=True):
-                st.markdown("#### Approval probability")
-                # Gauge steps derived from the cutoff (M18). Bar and
-                # steps use the sage/brick outcome tokens; the threshold
-                # line is the brass accent.
-                cut_pct = pred_threshold * 100
-                low_pct = low_risk_cut * 100
-                fig_gauge = go.Figure(go.Indicator(
-                    mode="gauge+number+delta",
-                    value=prob_approval * 100,
-                    # Fix B (2026-11-28): the gauge sits in a half-width
-                    # column, so at 390 px it is ~165 px wide and the
-                    # right tick "100" ran off the figure edge ("10").
-                    # The arc is inset (domain x 0.07–0.93) so the 0/50/
-                    # 100 labels sit inside the figure, the margins are
-                    # widened, and the ticks are explicit. Number/title
-                    # shrunk so they fit the narrow column too.
-                    domain={'x': [0.07, 0.93], 'y': [0, 1]},
-                    title={'text': "Approval Probability",
-                           'font': {'size': 15, 'color': "#ECE7DD"}},
-                    delta={'reference': cut_pct,
-                           'increasing': {'color': "#6FA287"},
-                           'decreasing': {'color': "#C4745E"},
-                           'font': {'size': 14}},
-                    number={'suffix': "%",
-                            'font': {'size': 36, 'color': "#ECE7DD"}},
-                    gauge={
-                        'axis': {'range': [0, 100], 'tickwidth': 1,
-                                 'tickcolor': "rgba(236,231,221,0.4)",
-                                 'tickvals': [0, 50, 100],
-                                 'ticktext': ["0", "50", "100"],
-                                 'tickfont': {'size': 12,
-                                              'color': "#A3ABA6"}},
-                        'bar': {'color': "#6FA287" if is_approved
-                                else "#C4745E", 'thickness': 0.35},
-                        'bgcolor': "rgba(26,32,36,0.6)",
-                        'borderwidth': 1,
-                        'bordercolor': "#2B3339",
-                        'steps': [
-                            {'range': [0, cut_pct],
-                             'color': 'rgba(196,116,94,0.18)'},
-                            {'range': [cut_pct, low_pct],
-                             'color': 'rgba(201,162,39,0.18)'},
-                            {'range': [low_pct, 100],
-                             'color': 'rgba(111,162,135,0.18)'}
-                        ],
-                        'threshold': {
-                            'line': {'color': "#C9A227", 'width': 4},
-                            'thickness': 0.8,
-                            'value': cut_pct
-                        }
-                    }
-                ))
-                fig_gauge.update_layout(
-                    template="plotly_dark",
-                    height=260,
-                    margin=dict(l=30, r=30, t=50, b=10),
-                    paper_bgcolor="rgba(0,0,0,0)"
-                )
-                st.plotly_chart(fig_gauge, width="stretch")
-        st.caption(
-            f"In short: below {pred_threshold:.0%} is declined, "
-            f"{pred_threshold:.0%} to {low_risk_cut:.0%} is close to the "
-            f"cutoff, {low_risk_cut:.0%} or above is clear of it.")
-        st.caption(
-            "This is the model's estimate of how often similar past "
-            "applications were approved. It is not a probability that "
-            "this loan will be repaid, and the probabilities are "
-            "uncalibrated.")
+                st.markdown("#### 1 · The loan requested")
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    loan_amount = st.number_input(
+                        "Loan Amount ($)", 1000, 39995,
+                        step=1000, key="f_loan_amount",
+                        help="Dollars. Training range 1,015–39,995.")
+                with c2:
+                    loan_term = select_with_default(
+                        "Loan term (months)", [12, 24, 36, 48, 60, 72, 84],
+                        "f_loan_term", 48,
+                        help="Months. Training range 12–84.")
+                with c3:
+                    purpose = select_with_default(
+                        "Loan Purpose",
+                        ["Personal", "Car", "Business", "Education", "Home"],
+                        "f_purpose", "Personal",
+                        help="What the loan is for.")
 
-        # 3 — Key drivers as a table, not coloured alert boxes. Rule-based
-        # checks against the underwriting boundary (650 / 0.40) — not a
-        # decomposition of the model's probability (no SHAP/local
-        # explanation exists in this app).
-        st.markdown("#### What pushed the result")
+            # Step 2 — can it be repaid? Income, obligations, buffer.
+            with st.container(border=True):
+                st.markdown("#### 2 · Income and existing obligations")
+                c1, c2 = st.columns(2)
+                with c1:
+                    income = st.number_input(
+                        "Applicant's monthly income ($)", 0, 19988,
+                        step=500, key="f_income",
+                        help="Dollars per month. Training range 2,009–19,988.")
+                    co_income = st.number_input(
+                        "Coapplicant Monthly Income ($)", 0, 9996,
+                        step=500, key="f_co_income",
+                        help="Dollars per month. Training range 1–9,996.")
+                    savings = st.number_input(
+                        "Savings Balance ($)", 0, 19996,
+                        step=1000, key="f_savings",
+                        help="Dollars. Training range 65–19,996.")
+                with c2:
+                    existing_loans = st.number_input(
+                        "Existing loans", 0, 4,
+                        key="f_existing_loans",
+                        help="Count. Training range 0–4.")
+                    collateral = st.number_input(
+                        "Collateral Value ($)", 0, 49954,
+                        step=2500, key="f_collateral",
+                        help="Dollars. Training range 36–49,954.")
+
+            # Step 3 — credit history. The two key drivers, full width.
+            with st.container(border=True):
+                st.markdown("#### 3 · Credit history")
+                credit_score = st.slider(
+                    "Credit Score (FICO)", 550, 799,
+                    key="f_credit",
+                    help=f"Credit score matters most here. In this data, "
+                         f"scores of {CREDIT_CUTOFF} or above were approved "
+                         "far more often.")
+                dti = st.slider(
+                    "Debt-to-Income (DTI) Ratio", 0.10, 0.60,
+                    step=0.01, key="f_dti",
+                    help=f"DTI matters most here. In this data, approvals "
+                         f"concentrate at DTI {DTI_CUTOFF:.2f} or below. The "
+                         "dataset does not define how DTI was calculated.")
+                st.caption(
+                    "Approval concentrates where Credit Score is 650 or above "
+                    "and DTI is 0.40 or below — see \"Explore the data\".")
+
+            # Step 4 — about the applicant. Lowest decision weight, last.
+            with st.container(border=True):
+                st.markdown("#### 4 · About the applicant")
+                c1, c2 = st.columns(2)
+                with c1:
+                    age = st.number_input(
+                        "Applicant Age", 21, 59,
+                        key="f_age",
+                        help="Years. Training range 21–59.")
+                    gender = select_with_default(
+                        "Gender", ["Male", "Female"], "f_gender", "Male",
+                        help="Male or Female, as recorded in the data.")
+                    marital = select_with_default(
+                        "Marital Status", ["Married", "Single"], "f_marital",
+                        "Married", help="Married or Single.")
+                    dependents = st.number_input(
+                        "Number of dependents", 0, 3,
+                        key="f_dependents",
+                        help="Count. Training range 0–3.")
+                with c2:
+                    education = select_with_default(
+                        "Education Level", ["Graduate", "Not Graduate"],
+                        "f_education", "Graduate",
+                        help="Graduate or Not Graduate.")
+                    employment = select_with_default(
+                        "Employment Status",
+                        ["Salaried", "Self-employed", "Contract", "Unemployed"],
+                        "f_employment", "Salaried",
+                        help="Salaried, Self-employed, Contract or Unemployed.")
+                    employer = select_with_default(
+                        "Employer Category", employer_options,
+                        "f_employer", "Private",
+                        help="Follows Employment Status — an Unemployed "
+                             "applicant has no employer category.")
+                    area = select_with_default(
+                        "Property Area", ["Urban", "Semiurban", "Rural"],
+                        "f_area", "Urban",
+                        help="Urban, Semiurban or Rural.")
+
+            submitted = st.form_submit_button(
+                "Predict approval", type="primary", width="stretch")
+
+        if submitted:
+            values = {
+                "Applicant_Income": income, "Coapplicant_Income": co_income,
+                "Employment_Status": employment, "Age": age,
+                "Marital_Status": marital, "Dependents": dependents,
+                "Credit_Score": credit_score, "Existing_Loans": existing_loans,
+                "DTI_Ratio": dti, "Savings": savings,
+                "Collateral_Value": collateral, "Loan_Amount": loan_amount,
+                "Loan_Term": loan_term, "Loan_Purpose": purpose,
+                "Property_Area": area, "Education_Level": education,
+                "Gender": gender, "Employer_Category": employer,
+            }
+            # Warnings are stored, not rendered here: they are shown in the
+            # results section (§5, layout §4.2), directly above the verdict,
+            # so a user who scrolls to the verdict cannot miss that it is
+            # unreliable. Cleared by _apply_preset with the verdict.
+            _warnings = check_cross_field(values)
+            _ood = check_ood(values)
+            if _ood:
+                _warnings.append(
+                    "Outside the training data — treat this result with "
+                    "caution. The model was trained only on: "
+                    + "; ".join(_ood) + ".")
+            st.session_state["last_warnings"] = _warnings
+            # Guarded inference (M19): validate columns, resolve the positive
+            # class from classes_, friendly error on failure.
+            try:
+                with st.spinner("Scoring application…"):
+                    input_df = pd.DataFrame([values])
+                    expected = list(getattr(model, "feature_names_in_", MODEL_FEATURES))
+                    if list(input_df.columns) != expected:
+                        input_df = input_df.reindex(columns=expected)
+                    if input_df.isna().any().any():
+                        raise ValueError("input has missing features")
+                    pos_idx = _positive_class_index(model)
+                    prob_approval = float(
+                        model.predict_proba(input_df)[0, pos_idx])
+                st.session_state["last_prediction"] = {
+                    "prob": prob_approval, "threshold": float(threshold),
+                    "values": values,
+                }
+            except Exception:
+                logger.exception("Prediction failed")
+                st.error(
+                    "Prediction failed. Please check the inputs and try again.")
+                st.session_state.pop("last_prediction", None)
+
+        # Results, verdict first (layout §5.1): verdict -> probability ->
+        # drivers -> next steps -> details. No banner div: the verdict is
+        # plain text, so it is never colour-only.
+    with _result_col:
+        st.markdown("### Result")
         st.caption(
-            "Rule-based checks against the underwriting boundary "
-            "(Credit Score 650, DTI 0.40). These are not per-applicant "
-            "model explanations — the app has no SHAP or local "
-            "explanation; do not present them as such.")
-        # Fix A (2026-11-28): the model's measured boundary is STRICT —
-        # credit above 650 and DTI below 0.40 (credit 651 scores 0.751,
-        # DTI 0.39 scores 0.830, but credit 650 / DTI 0.40 score ~0.03
-        # and are declined). Exactly 650 / 0.40 is therefore BELOW the
-        # model's boundary, not favourable, and the readings say so.
-        # (The 650 / 0.40 rectangle in the EDA is a descriptive,
-        # inclusive data summary — 83.1% approved inside it — not the
-        # model's decision boundary; do not conflate the two.)
-        # Fix B (2026-11-28): readings shortened, and the drivers
-        # are no longer a dataframe at all. The 4-column table
-        # (Factor / Your value / Boundary / Reading) could not fit
-        # 390 px even with short readings and narrow columns — the
-        # Reading column was still cut mid-word ("At or belo…") and
-        # the table forced a horizontal swipe (verified in
-        # screenshots). The drivers are now three wrapping lines in
-        # a bordered container, so every field, value, boundary and
-        # reading reads in full with no swipe at any width. Meaning
-        # is unchanged, including the Fix A exactly-on-boundary
-        # wording ("below the model's boundary").
-        if credit_score > CREDIT_CUTOFF:
-            _cs_reading = "Most approvals sit here."
-        elif credit_score == CREDIT_CUTOFF:
-            _cs_reading = ("Below the model's boundary — the model "
-                           "needs a score above 650.")
-        else:
-            _cs_reading = "Main reason against approval."
-        if dti < DTI_CUTOFF:
-            _dti_reading = "Approvals concentrate here."
-        elif abs(dti - DTI_CUTOFF) < 1e-9:
-            _dti_reading = ("Below the model's boundary — the model "
-                            "needs DTI below 0.40.")
-        else:
-            _dti_reading = "Main reason against approval."
-        # Fix A (2026-11-28): format extreme coverage as a multiple
-        # (e.g. 49x, not "4922%"). The underlying collat_coverage
-        # number is unchanged; only this display string is reformatted.
-        if collat_coverage >= 1000:
-            _col_reading = (
-                f"Covers {collat_coverage / 100:.0f}x the loan.")
-        elif collat_coverage >= 100:
-            _col_reading = f"Covers {collat_coverage:.0f}% of the loan."
-        else:
-            _col_reading = (f"Covers {collat_coverage:.0f}% of the loan — "
-                            "less than the loan.")
-        with st.container(border=True):
-            st.markdown(
-                f"**Credit score** — {credit_score} · boundary Above 650 "
-                f"— {_cs_reading}")
-            st.markdown(
-                f"**DTI ratio** — {dti:.2f} · boundary Below 0.40 "
-                f"— {_dti_reading}")
-            st.markdown(
-                f"**Collateral** — ${collateral:,.0f} · boundary 100% of "
-                f"loan — {_col_reading}")
+            "Demo only. This is not underwriting advice, and nothing is saved.")
 
-        # 4 — What to do next. Only actions that exist in the app.
-        st.markdown("#### What to do next")
-        if is_approved and prob_approval >= low_risk_cut:
-            st.write(
-                "Try a stricter cutoff above the tabs to see how much "
-                "headroom this application has.")
-        elif is_approved:
-            # Improvements 4A (2026-11-28): the old text told a user
-            # who was ALREADY on the Borderline preset to "try the
-            # Borderline applicant preset". The close-band next step now
-            # points at the tested changes below and at the cutoff
-            # slider / simulator, which are the actions that actually
-            # show how close this is to flipping.
-            st.write(
-                "This is within 10 points of the cutoff, so a small "
-                "change can flip it — see \"What would change my "
-                "result?\" below for the exact changes that flip this "
-                "application. Or move the cutoff slider above the tabs "
-                "to see the verdict change without re-predicting, and "
-                "check the Cutoff Simulator in \"How the model "
-                "performs\" for the same trade-off on past applications.")
-        else:
-            st.write(
-                "See which driver is below the boundary above, then try "
-                "the Prime applicant preset to see what a stronger "
-                "application looks like. Check the Cutoff Simulator in "
-                "\"How the model performs\" for the trade-off.")
+        for _w in st.session_state.get("last_warnings", []):
+            st.warning(_w)
 
-        # 5 — What would change my result? (Improvements 4A, 2026-11-28)
-        # Counterfactuals tested live through the loaded model for THIS
-        # applicant, judged against the CURRENT cutoff. The importance
-        # figures come from metrics.json (see _importance_strings /
-        # _no_effect_features); the probabilities come from
-        # _what_would_change. Nothing here is advice — it is the
-        # model's response to changing one thing at a time.
-        st.markdown("#### What would change my result?")
-        _gini_str, _perm_str = _importance_strings()
-        if _gini_str and _perm_str:
-            st.write(
-                f"Strongest inputs in {SELECTED_MODEL} — {IMP_TITLE}: "
-                f"{_gini_str}. Permutation importance on "
-                f"the test set (drop in F1 when shuffled): {_perm_str}. "
-                "Other inputs have smaller or near-zero impact; see below.")
-        _cfs = _what_would_change(
-            model, values, prob_approval, pred_threshold) \
-            if model is not None else []
-        if _cfs:
-            _lines = [
-                "Tested on this application — same model, only the "
-                "named input changed, everything else kept as entered "
-                f"(cutoff {pred_threshold:.0%}):"]
-            for _cf in _cfs:
-                _lines.append(
-                    f"- {_cf['label']} → {_cf['prob']:.1%} — "
-                    + ("flips the result." if _cf["flips"]
-                       else "does not flip it."))
-            st.markdown("\n".join(_lines))
-            _flips = [c for c in _cfs if c["flips"]]
-            if _flips:
-                _first = _flips[0]
-                st.write(
-                    "Smallest change tested that flips this case: "
-                    f"{_first['label']} → {_first['prob']:.1%}.")
+        prediction = st.session_state.get("last_prediction")
+        if prediction is None:
+            # No verdict before the user predicts (m12).
+            st.markdown(
+                '<div class="mp-empty"><strong>Your result appears here</strong>'
+                '<span>Pick an example applicant or fill in the form, then select '
+                '<b>Predict approval</b>.</span></div>', unsafe_allow_html=True)
+        else:
+            prob_approval = prediction["prob"]
+            # Fix A (2026-11-28): re-score at the CURRENT cutoff, not the
+            # cutoff stored when Predict was clicked. The stored probability
+            # does not change (the model is not re-run); only the verdict,
+            # gauge and caption follow the slider, so moving the cutoff
+            # after predicting updates the result immediately. Keep the
+            # stored threshold in step so a later rerun stays consistent.
+            pred_threshold = float(threshold)
+            if pred_threshold != prediction.get("threshold"):
+                st.session_state["last_prediction"]["threshold"] = pred_threshold
+            values = prediction["values"]
+            income = values["Applicant_Income"]
+            co_income = values["Coapplicant_Income"]
+            credit_score = values["Credit_Score"]
+            dti = values["DTI_Ratio"]
+            collateral = values["Collateral_Value"]
+            loan_amount = values["Loan_Amount"]
+            is_approved = prob_approval >= pred_threshold
+            # Cutoff-relative bands (M18): low-risk above cutoff + margin,
+            # conditional within the margin, declined below the cutoff.
+            low_risk_cut = min(pred_threshold + BAND_MARGIN, 0.95)
+
+            # 1 — Verdict, first and largest. Wording is copy.md §4; the
+            # "Text summary:" caption is kept (it restates probability,
+            # cutoff and band — the non-colour record of the verdict).
+            if is_approved and prob_approval >= low_risk_cut:
+                v_title = "Likely approved"
+                v_desc = (
+                    f"The model gives this application a {prob_approval:.1%} "
+                    f"chance of approval, well above the {pred_threshold:.0%} "
+                    "cutoff.")
+            elif is_approved:
+                v_title = "Approved — but close to the cutoff"
+                v_desc = (
+                    f"The model gives this application a {prob_approval:.1%} "
+                    f"chance of approval. That is above the "
+                    f"{pred_threshold:.0%} cutoff, but within 10 points of it, "
+                    "so a small change could flip the result.")
             else:
-                _last = _cfs[-1]
-                st.write(
-                    "None of the changes tested here flipped this case "
-                    "— it stays "
-                    f"{'approved' if is_approved else 'declined'} even "
-                    f"with {_last['label'].lower()} "
-                    f"({_last['prob']:.1%}).")
-        else:
-            st.write(
-                "No counterfactual could be tested for this application "
-                "— the changes above would not alter any input.")
-        _zero_feats, _near_feats = _no_effect_features()
-        if _zero_feats:
-            st.write(
-                "Changing any of these does not change this model's "
-                "result: " + ", ".join(_zero_feats) + f" — each has {IMP_TITLE} "
-                "0.0 in metrics.json (and permutation "
-                "importance 0.0 where it was measured). So if you change "
-                "one of them and the result stays the same, that is the "
-                "model working as trained, not a bug.")
-        if _near_feats:
-            st.write(
-                "Almost no effect either: " + ", ".join(_near_feats) +
-                " — permutation importance 0.0 and importance share 0.1% or "
-                "less each, so they barely move the result.")
-        st.caption(
-            "These are the model's responses for this applicant, not "
-            "advice. Income and loan changes do not always move the "
-            "result in the expected direction — the tested numbers "
-            "above are what the model actually does, including when a "
-            "change helps less than expected or not at all.")
+                v_title = "Likely declined"
+                v_desc = (
+                    f"The model gives this application a {prob_approval:.1%} "
+                    f"chance of approval, below the {pred_threshold:.0%} "
+                    "cutoff.")
+            # Verdict card: tone by outcome, but the title and number carry
+            # the verdict in text too (never colour-only).
+            _tone = ("is-yes" if prob_approval >= low_risk_cut
+                     else "is-close" if is_approved else "is-no")
+            st.markdown(
+                f'<div class="mp-verdict {_tone}">'
+                f'<p class="lp-kicker">Verdict at cutoff {pred_threshold:.2f}</p>'
+                f'<div class="mp-verdict-row"><h2>{v_title}</h2>'
+                f'<strong>{prob_approval:.1%}</strong></div>'
+                f'<div class="mp-meter" role="img" aria-label="Approval probability '
+                f'{prob_approval:.1%}, cutoff {pred_threshold:.0%}">'
+                f'<i style="width:{prob_approval:.1%}"></i>'
+                f'<b style="left:{pred_threshold:.1%}"></b></div>'
+                f'<p>{v_desc}</p></div>', unsafe_allow_html=True)
+            st.caption(
+                "Text summary: " + v_title + " — approval probability "
+                f"{prob_approval:.1%}, cutoff {pred_threshold:.0%}, clear of "
+                f"the cutoff at {low_risk_cut:.0%} or above.")
 
-        # 6 — Details, collapsed. KPIs are derived arithmetic, not the
-        # answer, so they live here with a one-row input summary.
-        with st.expander("Your entries and calculated figures"):
-            kpi1, kpi2, kpi3 = st.columns(3)
-            with kpi1:
-                st.metric("Total monthly income", f"${tot_income:,.0f}")
-            with kpi2:
-                st.metric("Loan as a multiple of annual income",
-                          f"{lti_ratio:.2f}x")
-            with kpi3:
-                st.metric("Collateral as % of loan",
-                          f"{collat_coverage:.0f}%")
-            # Fix B (2026-11-28): the entries were one 18-column row,
-            # which forced a horizontal swipe at 390 px. Transposed to
-            # two columns (Field / Value, one row per input) so the
-            # whole table fits a phone with no swipe. Same values.
-            st.dataframe(
-                pd.DataFrame([
-                    {"Field": k.replace("_", " "), "Value": str(v)}
-                    for k, v in values.items()
-                ]),
-                width="stretch", hide_index=True,
-                column_config={
-                    "Field": st.column_config.TextColumn(width="medium"),
-                    "Value": st.column_config.TextColumn(width="large"),
-                })
-        st.caption(
-            "Demo only. This is not underwriting advice, and nothing "
-            "is saved.")
+            # Derived figures, computed exactly as before (m19).
+            tot_income = income + co_income
+            annual_income = max(tot_income * 12, 1)
+            lti_ratio = loan_amount / annual_income
+            # loan_amount min is 1000, so no dead else-branch (m19).
+            collat_coverage = (collateral / loan_amount) * 100
+
+            # 2 — Probability, in context. Gauge kept but demoted: smaller
+            # (340 -> 260 px) and beside the number, below the verdict.
+            _p1, _p2 = st.columns([1, 1])
+            with _p1:
+                st.metric(
+                    "Approval probability", f"{prob_approval:.1%}",
+                    delta=f"{(prob_approval - pred_threshold):+.1%} vs "
+                          f"{pred_threshold:.0%} cutoff")
+                st.caption(
+                    f"Low-risk band starts at {low_risk_cut:.0%}. "
+                    "Probabilities are uncalibrated.")
+            with _p2:
+                with st.container(border=True):
+                    st.markdown("#### Approval probability")
+                    # Gauge steps derived from the cutoff (M18). Bar and
+                    # steps use the sage/brick outcome tokens; the threshold
+                    # line is the brass accent.
+                    cut_pct = pred_threshold * 100
+                    low_pct = low_risk_cut * 100
+                    fig_gauge = go.Figure(go.Indicator(
+                        mode="gauge+number+delta",
+                        value=prob_approval * 100,
+                        # Fix B (2026-11-28): the gauge sits in a half-width
+                        # column, so at 390 px it is ~165 px wide and the
+                        # right tick "100" ran off the figure edge ("10").
+                        # The arc is inset (domain x 0.07–0.93) so the 0/50/
+                        # 100 labels sit inside the figure, the margins are
+                        # widened, and the ticks are explicit. Number/title
+                        # shrunk so they fit the narrow column too.
+                        domain={'x': [0.07, 0.93], 'y': [0, 1]},
+                        title={'text': "Approval Probability",
+                               'font': {'size': 15, 'color': "#ECE7DD"}},
+                        delta={'reference': cut_pct,
+                               'increasing': {'color': "#6FA287"},
+                               'decreasing': {'color': "#C4745E"},
+                               'font': {'size': 14}},
+                        number={'suffix': "%",
+                                'font': {'size': 36, 'color': "#ECE7DD"}},
+                        gauge={
+                            'axis': {'range': [0, 100], 'tickwidth': 1,
+                                     'tickcolor': "rgba(236,231,221,0.4)",
+                                     'tickvals': [0, 50, 100],
+                                     'ticktext': ["0", "50", "100"],
+                                     'tickfont': {'size': 12,
+                                                  'color': "#A3ABA6"}},
+                            'bar': {'color': "#6FA287" if is_approved
+                                    else "#C4745E", 'thickness': 0.35},
+                            'bgcolor': "rgba(26,32,36,0.6)",
+                            'borderwidth': 1,
+                            'bordercolor': "#2B3339",
+                            'steps': [
+                                {'range': [0, cut_pct],
+                                 'color': 'rgba(196,116,94,0.18)'},
+                                {'range': [cut_pct, low_pct],
+                                 'color': 'rgba(201,162,39,0.18)'},
+                                {'range': [low_pct, 100],
+                                 'color': 'rgba(111,162,135,0.18)'}
+                            ],
+                            'threshold': {
+                                'line': {'color': "#C9A227", 'width': 4},
+                                'thickness': 0.8,
+                                'value': cut_pct
+                            }
+                        }
+                    ))
+                    fig_gauge.update_layout(
+                        template="plotly_dark",
+                        height=260,
+                        margin=dict(l=30, r=30, t=50, b=10),
+                        paper_bgcolor="rgba(0,0,0,0)"
+                    )
+                    st.plotly_chart(fig_gauge, width="stretch")
+            st.caption(
+                f"In short: below {pred_threshold:.0%} is declined, "
+                f"{pred_threshold:.0%} to {low_risk_cut:.0%} is close to the "
+                f"cutoff, {low_risk_cut:.0%} or above is clear of it.")
+            st.caption(
+                "This is the model's estimate of how often similar past "
+                "applications were approved. It is not a probability that "
+                "this loan will be repaid, and the probabilities are "
+                "uncalibrated.")
+
+            # 3 — Key drivers as a table, not coloured alert boxes. Rule-based
+            # checks against the underwriting boundary (650 / 0.40) — not a
+            # decomposition of the model's probability (no SHAP/local
+            # explanation exists in this app).
+            st.markdown("#### What pushed the result")
+            st.caption(
+                "Rule-based checks against the underwriting boundary "
+                "(Credit Score 650, DTI 0.40). These are not per-applicant "
+                "model explanations — the app has no SHAP or local "
+                "explanation; do not present them as such.")
+            # Fix A (2026-11-28): the model's measured boundary is STRICT —
+            # credit above 650 and DTI below 0.40 (credit 651 scores 0.751,
+            # DTI 0.39 scores 0.830, but credit 650 / DTI 0.40 score ~0.03
+            # and are declined). Exactly 650 / 0.40 is therefore BELOW the
+            # model's boundary, not favourable, and the readings say so.
+            # (The 650 / 0.40 rectangle in the EDA is a descriptive,
+            # inclusive data summary — 83.1% approved inside it — not the
+            # model's decision boundary; do not conflate the two.)
+            # Fix B (2026-11-28): readings shortened, and the drivers
+            # are no longer a dataframe at all. The 4-column table
+            # (Factor / Your value / Boundary / Reading) could not fit
+            # 390 px even with short readings and narrow columns — the
+            # Reading column was still cut mid-word ("At or belo…") and
+            # the table forced a horizontal swipe (verified in
+            # screenshots). The drivers are now three wrapping lines in
+            # a bordered container, so every field, value, boundary and
+            # reading reads in full with no swipe at any width. Meaning
+            # is unchanged, including the Fix A exactly-on-boundary
+            # wording ("below the model's boundary").
+            if credit_score > CREDIT_CUTOFF:
+                _cs_reading = "Most approvals sit here."
+            elif credit_score == CREDIT_CUTOFF:
+                _cs_reading = ("Below the model's boundary — the model "
+                               "needs a score above 650.")
+            else:
+                _cs_reading = "Main reason against approval."
+            if dti < DTI_CUTOFF:
+                _dti_reading = "Approvals concentrate here."
+            elif abs(dti - DTI_CUTOFF) < 1e-9:
+                _dti_reading = ("Below the model's boundary — the model "
+                                "needs DTI below 0.40.")
+            else:
+                _dti_reading = "Main reason against approval."
+            # Fix A (2026-11-28): format extreme coverage as a multiple
+            # (e.g. 49x, not "4922%"). The underlying collat_coverage
+            # number is unchanged; only this display string is reformatted.
+            if collat_coverage >= 1000:
+                _col_reading = (
+                    f"Covers {collat_coverage / 100:.0f}x the loan.")
+            elif collat_coverage >= 100:
+                _col_reading = f"Covers {collat_coverage:.0f}% of the loan."
+            else:
+                _col_reading = (f"Covers {collat_coverage:.0f}% of the loan — "
+                                "less than the loan.")
+            with st.container(border=True):
+                st.markdown(
+                    f"**Credit score** — {credit_score} · boundary Above 650 "
+                    f"— {_cs_reading}")
+                st.markdown(
+                    f"**DTI ratio** — {dti:.2f} · boundary Below 0.40 "
+                    f"— {_dti_reading}")
+                st.markdown(
+                    f"**Collateral** — ${collateral:,.0f} · boundary 100% of "
+                    f"loan — {_col_reading}")
+
+            # 4 — What to do next. Only actions that exist in the app.
+            st.markdown("#### What to do next")
+            if is_approved and prob_approval >= low_risk_cut:
+                st.write(
+                    "Try a stricter cutoff above the tabs to see how much "
+                    "headroom this application has.")
+            elif is_approved:
+                # Improvements 4A (2026-11-28): the old text told a user
+                # who was ALREADY on the Borderline preset to "try the
+                # Borderline applicant preset". The close-band next step now
+                # points at the tested changes below and at the cutoff
+                # slider / simulator, which are the actions that actually
+                # show how close this is to flipping.
+                st.write(
+                    "This is within 10 points of the cutoff, so a small "
+                    "change can flip it — see \"What would change my "
+                    "result?\" below for the exact changes that flip this "
+                    "application. Or move the cutoff slider above the tabs "
+                    "to see the verdict change without re-predicting, and "
+                    "check the Cutoff Simulator in \"How the model "
+                    "performs\" for the same trade-off on past applications.")
+            else:
+                st.write(
+                    "See which driver is below the boundary above, then try "
+                    "the Prime applicant preset to see what a stronger "
+                    "application looks like. Check the Cutoff Simulator in "
+                    "\"How the model performs\" for the trade-off.")
+
+            # 5 — What would change my result? (Improvements 4A, 2026-11-28)
+            # Counterfactuals tested live through the loaded model for THIS
+            # applicant, judged against the CURRENT cutoff. The importance
+            # figures come from metrics.json (see _importance_strings /
+            # _no_effect_features); the probabilities come from
+            # _what_would_change. Nothing here is advice — it is the
+            # model's response to changing one thing at a time.
+            st.markdown("#### What would change my result?")
+            _gini_str, _perm_str = _importance_strings()
+            if _gini_str and _perm_str:
+                st.write(
+                    f"Strongest inputs in {SELECTED_MODEL} — {IMP_TITLE}: "
+                    f"{_gini_str}. Permutation importance on "
+                    f"the test set (drop in F1 when shuffled): {_perm_str}. "
+                    "Other inputs have smaller or near-zero impact; see below.")
+            _cfs = _what_would_change(
+                model, values, prob_approval, pred_threshold) \
+                if model is not None else []
+            if _cfs:
+                _lines = [
+                    "Tested on this application — same model, only the "
+                    "named input changed, everything else kept as entered "
+                    f"(cutoff {pred_threshold:.0%}):"]
+                for _cf in _cfs:
+                    _lines.append(
+                        f"- {_cf['label']} → {_cf['prob']:.1%} — "
+                        + ("flips the result." if _cf["flips"]
+                           else "does not flip it."))
+                st.markdown("\n".join(_lines))
+                _flips = [c for c in _cfs if c["flips"]]
+                if _flips:
+                    _first = _flips[0]
+                    st.write(
+                        "Smallest change tested that flips this case: "
+                        f"{_first['label']} → {_first['prob']:.1%}.")
+                else:
+                    _last = _cfs[-1]
+                    st.write(
+                        "None of the changes tested here flipped this case "
+                        "— it stays "
+                        f"{'approved' if is_approved else 'declined'} even "
+                        f"with {_last['label'].lower()} "
+                        f"({_last['prob']:.1%}).")
+            else:
+                st.write(
+                    "No counterfactual could be tested for this application "
+                    "— the changes above would not alter any input.")
+            _zero_feats, _near_feats = _no_effect_features()
+            if _zero_feats:
+                st.write(
+                    "Changing any of these does not change this model's "
+                    "result: " + ", ".join(_zero_feats) + f" — each has {IMP_TITLE} "
+                    "0.0 in metrics.json (and permutation "
+                    "importance 0.0 where it was measured). So if you change "
+                    "one of them and the result stays the same, that is the "
+                    "model working as trained, not a bug.")
+            if _near_feats:
+                st.write(
+                    "Almost no effect either: " + ", ".join(_near_feats) +
+                    " — permutation importance 0.0 and importance share 0.1% or "
+                    "less each, so they barely move the result.")
+            st.caption(
+                "These are the model's responses for this applicant, not "
+                "advice. Income and loan changes do not always move the "
+                "result in the expected direction — the tested numbers "
+                "above are what the model actually does, including when a "
+                "change helps less than expected or not at all.")
+
+            # 6 — Details, collapsed. KPIs are derived arithmetic, not the
+            # answer, so they live here with a one-row input summary.
+            with st.expander("Your entries and calculated figures"):
+                kpi1, kpi2, kpi3 = st.columns(3)
+                with kpi1:
+                    st.metric("Total monthly income", f"${tot_income:,.0f}")
+                with kpi2:
+                    st.metric("Loan as a multiple of annual income",
+                              f"{lti_ratio:.2f}x")
+                with kpi3:
+                    st.metric("Collateral as % of loan",
+                              f"{collat_coverage:.0f}%")
+                # Fix B (2026-11-28): the entries were one 18-column row,
+                # which forced a horizontal swipe at 390 px. Transposed to
+                # two columns (Field / Value, one row per input) so the
+                # whole table fits a phone with no swipe. Same values.
+                st.dataframe(
+                    pd.DataFrame([
+                        {"Field": k.replace("_", " "), "Value": str(v)}
+                        for k, v in values.items()
+                    ]),
+                    width="stretch", hide_index=True,
+                    column_config={
+                        "Field": st.column_config.TextColumn(width="medium"),
+                        "Value": st.column_config.TextColumn(width="large"),
+                    })
+            st.caption(
+                "Demo only. This is not underwriting advice, and nothing "
+                "is saved.")
 
 # ==============================================================================
 # TAB 2: EXPLORATORY DATA ANALYSIS (EDA)
@@ -1936,43 +2330,7 @@ with tab_eda:
             with st.container(border=True):
                 st.markdown("#### Approved vs rejected")
                 st.caption("Share of past applications approved or rejected.")
-                target_counts = clean_df["Loan_Approved"].value_counts().reset_index()
-                target_counts.columns = ["Status", "Count"]
-                # Labels / colours built from computed values (M15).
-                target_counts["Pct"] = target_counts["Count"] / n_labelled * 100
-                target_counts["Label"] = target_counts.apply(
-                    lambda r: (
-                        f"{'Approved' if r['Status'] == 'Yes' else 'Rejected'} "
-                        f"({r['Pct']:.1f}%, n={int(r['Count'])})"), axis=1)
-                colour_map = {
-                    row["Label"]: ("#6FA287" if row["Status"] == "Yes" else "#C4745E")
-                    for _, row in target_counts.iterrows()
-                }
-                fig_pie = px.pie(
-                    target_counts, names="Label", values="Count",
-                    color="Label", color_discrete_map=colour_map, hole=0.60)
-                # Fix B (2026-11-28): outside labels were clipped at
-                # 820/390/360 px ("ved (31.4%, n=298)"). The full
-                # label now lives in the legend below the chart (a
-                # vertical list, so "Approved (31.4%, n=298)" /
-                # "Rejected (68.6%, n=652)" read in full at 390 px),
-                # and the wedges carry only the percentage inside —
-                # both wedges are large enough for that. The text
-                # summary caption below still states both counts.
-                fig_pie.update_traces(
-                    textposition='inside', textinfo='percent',
-                    textfont=dict(size=13, color="#ECE7DD"),
-                    marker=dict(line=dict(color='#101418', width=2)))
-                fig_pie = style_fig(fig_pie, height=350, legend="below")
-                fig_pie.update_layout(
-                    margin=dict(t=16, b=96, l=20, r=20),
-                    legend=dict(
-                        orientation="v", yanchor="top", y=-0.08,
-                        xanchor="center", x=0.5,
-                        font=dict(family=FONT_FAMILY, size=12,
-                                  color=INK_SECONDARY),
-                        bgcolor="rgba(0,0,0,0)", borderwidth=0))
-                st.plotly_chart(fig_pie, width="stretch")
+                st.plotly_chart(target_donut_figure(clean_df), width="stretch")
                 st.caption(
                     f"Text summary: {n_approved} approved "
                     f"({approval_rate:.1f}%) and {n_rejected} rejected "
@@ -1984,49 +2342,8 @@ with tab_eda:
                 st.caption(
                     "Approvals concentrate where credit score is 650 or above "
                     "and DTI is 0.40 or below. It is a pattern, not a rule.")
-                fig_scatter = px.scatter(
-                    clean_df, x="Credit_Score", y="DTI_Ratio",
-                    color="Loan_Approved",
-                    color_discrete_map={"Yes": "#6FA287", "No": "#C4745E"},
-                    opacity=0.85,
-                    hover_data=["Applicant_Income", "Loan_Amount",
-                                "Employment_Status"],
-                    labels={"Loan_Approved": "Approved",
-                            "Credit_Score": "Credit Score (FICO)",
-                            "DTI_Ratio": "Debt-to-Income (DTI)"})
-                fig_scatter.add_vline(
-                    x=CREDIT_CUTOFF, line_dash="dash", line_color="#C9A227",
-                    line_width=1.5,
-                    annotation_text=f"Min Score: {CREDIT_CUTOFF}",
-                    annotation_position="top left",
-                    annotation_font_color="#ECE7DD",
-                    annotation_font_size=12)
-                fig_scatter.add_hline(
-                    y=DTI_CUTOFF, line_dash="dash", line_color="#C9A227",
-                    line_width=1.5,
-                    annotation_text=f"Max DTI: {DTI_CUTOFF:.2f}",
-                    annotation_position="bottom right",
-                    annotation_font_color="#ECE7DD",
-                    annotation_font_size=12)
-                # Fix B (2026-11-28): the legend sat on the x-axis
-                # title "Credit Score (FICO)". It is pushed below the
-                # axis title (legend y=-0.28, bottom margin 110) so
-                # the two no longer overlap at 390 px. The "Min
-                # Score: 650" annotation keeps its top-left position;
-                # the modebar that overlapped it on a phone is hidden
-                # below 640 px in assets/style.css.
-                fig_scatter = style_fig(
-                    fig_scatter, height=350, showgrid_x=True,
-                    margin=dict(t=16, b=110, l=20, r=20))
-                fig_scatter.update_layout(
-                    legend=dict(
-                        orientation="h", yanchor="top", y=-0.28,
-                        xanchor="center", x=0.5,
-                        font=dict(family=FONT_FAMILY, size=12,
-                                  color=INK_SECONDARY),
-                        bgcolor="rgba(0,0,0,0)", borderwidth=0,
-                        itemwidth=30, tracegroupgap=4))
-                st.plotly_chart(fig_scatter, width="stretch")
+                st.plotly_chart(credit_dti_scatter_figure(clean_df),
+                                width="stretch")
                 # Quantified boundary (M30) — from metrics.json, not asserted.
                 _in_n = BOUNDARY.get("in_rectangle_n")
                 _in_rate = BOUNDARY.get("approval_rate_inside")
@@ -2142,20 +2459,7 @@ with tab_eda:
                 clean_df,
                 cache_key=(METRICS.get("data_sha256"), len(clean_df)),
             )
-            # Fix B (2026-11-28): text_auto=True squeezed two-character
-            # values into ~28 px cells at 390 px and they vanished.
-            # Cell values are off; the colour pattern + colourbar carry
-            # the chart at any width, the exact value is on hover, and
-            # the caption below still states the two target
-            # correlations (Credit +0.49, DTI −0.47).
-            fig_heat = px.imshow(
-                corr_matrix, text_auto=False, aspect="auto",
-                color_continuous_scale=DIVERGING_SCALE, zmin=-1, zmax=1)
-            fig_heat.update_layout(coloraxis_colorbar=dict(
-                title="Correlation",
-                title_font=dict(size=12, color="#A3ABA6"),
-                tickfont=dict(size=12, color="#A3ABA6")))
-            st.plotly_chart(style_fig(fig_heat, height=500, legend="none"),
+            st.plotly_chart(correlation_heatmap_figure(corr_matrix),
                             width="stretch")
             # Target correlations from metrics.json (M1), not the heatmap.
             _cred = CORRELATIONS.get("Credit_Score")
@@ -2176,36 +2480,15 @@ with tab_eda:
         # loaded above; no hard-coded rates. ---
         with st.container(border=True):
             st.markdown("#### Credit score and DTI, approved vs rejected")
-            _plot_df = clean_df.assign(
-                Outcome=clean_df["Loan_Approved"].map(
-                    {"Yes": "Approved", "No": "Rejected"}))
             _eda_c1, _eda_c2 = st.columns(2)
+            # Fix B (2026-11-28): short titles — long ones wrapped into
+            # the modebar at 390 px.
             for _col, _ax_col, _title in [
-                    # Fix B (2026-11-28): titles shortened — each violin
-                    # is ~165 px wide in its half-column at 390 px, so
-                    # "Credit Score by outcome" wrapped into the
-                    # modebar. The heading above the pair already says
-                    # what the charts are; the modebar is also hidden
-                    # below 640 px in assets/style.css.
                     ("Credit_Score", _eda_c1, "Credit Score"),
                     ("DTI_Ratio", _eda_c2, "DTI Ratio")]:
                 with _ax_col:
-                    fig_v = px.violin(
-                        _plot_df, x="Outcome", y=_col, color="Outcome",
-                        color_discrete_map={"Approved": "#6FA287",
-                                            "Rejected": "#C4745E"},
-                        box=True, points=False, title=_title)
-                    fig_v.update_traces(
-                        selector=dict(name="Approved"),
-                        fillcolor=APPROVED_FILL,
-                        line=dict(color=APPROVED))
-                    fig_v.update_traces(
-                        selector=dict(name="Rejected"),
-                        fillcolor=REJECTED_FILL,
-                        line=dict(color=REJECTED))
                     st.plotly_chart(
-                        style_fig(fig_v, height=320, legend="none",
-                                  margin=dict(t=40, b=20, l=20, r=20)),
+                        outcome_violin_figure(clean_df, _col, _title),
                         width="stretch")
             _cs_med = clean_df.groupby("Loan_Approved")["Credit_Score"].median()
             _dti_med = clean_df.groupby("Loan_Approved")["DTI_Ratio"].median()
@@ -2221,41 +2504,10 @@ with tab_eda:
 
         with st.container(border=True):
             st.markdown("#### Approval rate by band")
-            _band_c1, _band_c2 = st.columns(2)
-            for _col, _bins, _labels, _ax_col, _title in [
-                    # Fix B (2026-11-28): titles shortened for the same
-                    # reason as the violins above — each band chart is
-                    # ~165 px wide at 390 px, so "Approval rate by
-                    # Credit Score band" wrapped into the modebar. The
-                    # section heading already says "Approval rate by
-                    # band", and the y-axis title says "Approval rate
-                    # (%)".
-                    ("Credit_Score", [550, 600, 650, 700, 750, 800],
-                     ["550–599", "600–649", "650–699", "700–749", "750–799"],
-                     _band_c1, "Credit Score bands"),
-                    ("DTI_Ratio", [0.10, 0.20, 0.30, 0.40, 0.50, 0.61],
-                     ["0.10–0.19", "0.20–0.29", "0.30–0.39", "0.40–0.49",
-                      "0.50–0.60"],
-                     _band_c2, "DTI bands")]:
+            for _spec, _ax_col in zip(BAND_SPECS, st.columns(2)):
                 with _ax_col:
-                    _bf = _band_frame(clean_df, _col, _bins, _labels)
-                    fig_b = px.bar(
-                        _bf, x="Band", y="Approval_Rate",
-                        text=_bf.apply(
-                            lambda r: f"{r['Approval_Rate']:.0f}% (n={int(r['N'])})",
-                            axis=1),
-                        color="Approval_Rate",
-                        color_continuous_scale=SEQUENTIAL_SCALE,
-                        title=_title)
-                    fig_b.update_traces(textposition="outside",
-                                        textfont=dict(size=12, color="#ECE7DD"))
-                    fig_b.update_layout(coloraxis_showscale=False)
-                    st.plotly_chart(
-                        style_fig(fig_b, height=340, legend="none",
-                                  margin=dict(t=40, b=20, l=20, r=20),
-                                  y_range=[0, 115],
-                                  y_title="Approval rate (%)"),
-                        width="stretch")
+                    st.plotly_chart(band_figure(clean_df, *_spec),
+                                    width="stretch")
             # Fix C (2026-11-28): the old caption said "about 50%" for
             # the bands above 650 / below 0.40, but the DTI 0.30–0.39
             # band is 42.3% (Credit 650–699 55.2%, 700–749 48.5%). The
@@ -2297,25 +2549,14 @@ with tab_eda:
 
         with st.container(border=True):
             st.markdown("#### Missing data")
-            _miss = raw_df.isna().sum()
-            _miss = _miss[_miss > 0].sort_values(ascending=False)
-            _miss_df = pd.DataFrame(
-                {"Column": _miss.index, "Rows missing": _miss.values})
-            fig_m = px.bar(_miss_df, x="Column", y="Rows missing",
-                           text="Rows missing",
-                           color="Rows missing",
-                           color_continuous_scale=SEQUENTIAL_SCALE)
-            fig_m.update_traces(textposition="outside",
-                                textfont=dict(size=12, color="#ECE7DD"))
-            fig_m.update_layout(coloraxis_showscale=False)
-            fig_m.update_xaxes(tickangle=-45)
-            st.plotly_chart(style_fig(fig_m, height=360, legend="none"),
-                            width="stretch")
+            st.plotly_chart(missingness_figure(raw_df), width="stretch")
             _n_miss_rows = int(raw_df.isna().any(axis=1).sum())
+            _miss_cols = raw_df.isna().sum()[lambda s: s > 0]
             st.caption(
                 f"Text summary: {_n_miss_rows} of {len(raw_df)} rows have at "
-                "least one missing value, with exactly 50 missing in each "
-                "affected column. Imputation touches most rows, not a corner case.")
+                f"least one missing value, with {_miss_cols.min()}–"
+                f"{_miss_cols.max()} missing in each affected column. "
+                "Imputation touches most rows, not a corner case.")
 
         st.divider()
         st.divider()
@@ -2849,10 +3090,11 @@ with tab_insights:
         for k, v in _fi_sorted[:2])
     _sel_cv_f1 = float(METRICS.get("selected_model_best_cv_f1", 0))
     _tuned_cv = METRICS.get("tuned", {}) or {}
-    _gb_f1 = float((_tuned_cv.get("Gradient Boosting") or {}).get("best_cv_f1", 0))
-    _knn_f1 = float((_tuned_cv.get("KNN") or {}).get("best_cv_f1", 0))
-    _rf_f1 = float((_tuned_cv.get("Random Forest") or {}).get("best_cv_f1", 0))
-    _lr_f1 = float((_tuned_cv.get("Logistic Regression") or {}).get("best_cv_f1", 0))
+    _others_f1 = ", ".join(
+        f"{n} {float(v.get('best_cv_f1', 0)):.4f}"
+        for n, v in sorted(_tuned_cv.items(),
+                           key=lambda kv: -float(kv[1].get("best_cv_f1", 0)))
+        if n != SELECTED_MODEL)
     # Split into three short containers (layout §7) so the takeaways are
     # scannable instead of one wall of text. Sentences and interpolated
     # values are unchanged in substance; only structure and plain wording
@@ -2872,7 +3114,7 @@ with tab_insights:
            * {_gini_text} together account for most of it. Importance share is associative, not variance explained, and it says nothing about what caused an approval.
            * Approvals concentrate where credit score is 650 or above and DTI is 0.40 or below — {BOUNDARY.get("in_rectangle_n", "—")} rows inside that rectangle, {BOUNDARY.get("approval_rate_inside", 0):.1%} approved inside vs {BOUNDARY.get("approval_rate_outside", 0):.1%} outside (see "Explore the data").
         2. **Why {SELECTED_MODEL} was chosen:**
-           * {SELECTED_MODEL} led tuned 5-fold CV F1 at {_sel_cv_f1:.4f} (KNN {_knn_f1:.4f}, Random Forest {_rf_f1:.4f}, Gradient Boosting {_gb_f1:.4f}, Logistic Regression {_lr_f1:.4f}), capturing the non-linear Credit Score / DTI approval region accurately.
+           * {SELECTED_MODEL} led tuned 5-fold CV F1 at {_sel_cv_f1:.4f} (others: {_others_f1}), capturing the non-linear Credit Score / DTI approval region accurately.
         3. **Fairness — what was not checked:**
            * No fairness or disparate-impact check exists in this project. Gender, Property Area and Marital Status are model inputs, and low importance share does not prove the model treats groups fairly. No compliance is claimed.
         4. **Leakage:**

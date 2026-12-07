@@ -1,0 +1,2 @@
+# Keep data byte-identical to the SHA-256 pinned in metrics.json (no CRLF conversion on Windows)
+*.csv -text
