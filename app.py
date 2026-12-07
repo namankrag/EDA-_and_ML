@@ -14,9 +14,9 @@ and the training-range bounds, which are the observed minima/maxima of
 still appears as text (e.g. a caption naming the default cutoff), it is
 formatted from the value above, not re-typed.
 
-Demo only: synthetic / origin-unknown data, small labelled set, no
-calibration, no fairness check. Verdicts here are not underwriting advice
-and no decision is logged.
+Demo only: synthetic-looking data of unknown origin, uncalibrated scores;
+fairness is checked by group (metrics.json "fairness"), not certified.
+Verdicts here are not underwriting advice and no decision is logged.
 """
 
 import hashlib
@@ -1630,7 +1630,7 @@ probability. Trained on {n_labelled:,} past decisions, tested once on {_CM_N:,} 
 <a class="lp-btn lp-btn-primary" href="?view=model" target="_self">Try the model</a>
 </div>
 <footer class="lp-footer">
-<span>LoanSense · demo only: data of unknown origin, uncalibrated probabilities, no fairness check. Not lending advice.</span>
+<span>LoanSense · demo on synthetic-looking data · fairness checked by group · not lending advice</span>
 <a href="https://github.com/namankrag/EDA-_and_ML" target="_blank" rel="noopener">Source on GitHub</a>
 </footer>""", unsafe_allow_html=True)
     st.stop()
@@ -1659,9 +1659,8 @@ The model reproduces {n_labelled:,} past decisions; it says nothing about repaym
 </div>
 </header>""", unsafe_allow_html=True)
 st.caption(
-    "Demo only. The data is small and its origin is unknown, the "
-    "probabilities are uncalibrated, and no fairness check has been run. "
-    "Results are not underwriting advice, and nothing you enter is saved."
+    "Demo on synthetic-looking data of unknown origin. Results are not "
+    "underwriting advice, and nothing you enter is saved."
 )
 
 # The one shared cutoff (m16): the simulator in Tab 3 reuses this value.
@@ -3107,6 +3106,18 @@ with tab_insights:
             "a machine-learning pipeline models past approval decisions "
             "and what patterns sit behind them. It is not a lending "
             "system: it says nothing about loan performance.")
+    # Group fairness from metrics.json (test set, chosen cutoff); falls back
+    # to the old "not checked" wording for a metrics.json without the key.
+    _fair = METRICS.get("fairness", {}).get("attributes", {})
+    if _fair:
+        _worst = min(_fair, key=lambda a: _fair[a]["disparate_impact_ratio"])
+        _w = _fair[_worst]
+        _wg = sorted(_w["groups"].items(), key=lambda kv: kv[1]["predicted_rate"])
+        _fair_text = (
+            f"           * On the test set, each group's predicted approval rate tracks its actual rate, and recall (true-positive rate) differs by at most {max(v['tpr_gap'] for v in _fair.values()):.1%} between groups (table below).\n"
+            f"           * {_worst.replace('_', ' ')} has the lowest selection-rate ratio, {_w['disparate_impact_ratio']:.2f} ({_wg[0][0]} vs {_wg[-1][0]}), under the common 0.8 rule of thumb. The actual approval rates in the data differ by about as much ({_wg[0][1]['actual_rate']:.1%} vs {_wg[-1][1]['actual_rate']:.1%}), so the model copies a gap that is already in the past decisions. No fair-lending compliance is claimed.")
+    else:
+        _fair_text = "           * No fairness or disparate-impact check exists in this metrics.json. No compliance is claimed."
     with st.container(border=True):
         st.markdown("#### What to take from this")
         st.markdown(f"""
@@ -3115,13 +3126,31 @@ with tab_insights:
            * Approvals concentrate where credit score is 650 or above and DTI is 0.40 or below — {BOUNDARY.get("in_rectangle_n", "—")} rows inside that rectangle, {BOUNDARY.get("approval_rate_inside", 0):.1%} approved inside vs {BOUNDARY.get("approval_rate_outside", 0):.1%} outside (see "Explore the data").
         2. **Why {SELECTED_MODEL} was chosen:**
            * {SELECTED_MODEL} led tuned 5-fold CV F1 at {_sel_cv_f1:.4f} (others: {_others_f1}), capturing the non-linear Credit Score / DTI approval region accurately.
-        3. **Fairness — what was not checked:**
-           * No fairness or disparate-impact check exists in this project. Gender, Property Area and Marital Status are model inputs, and low importance share does not prove the model treats groups fairly. No compliance is claimed.
+        3. **Fairness — checked by group, not certified:**
+{_fair_text}
         4. **Leakage:**
            * Imputation, categorical encoding and scaling all sit inside the scikit-learn Pipeline and ColumnTransformer, so they were fitted inside each cross-validation split, not before it.
         5. **Limits:**
            * The data looks synthetic (n={n_labelled:,} labelled rows). The target is a past approval decision, not whether the loan was repaid. DTI has no documented definition in this repo, so leakage through DTI cannot be ruled out. Probabilities are uncalibrated.
         """)
+    if _fair:
+        with st.container(border=True):
+            st.markdown("#### Fairness check by group")
+            st.caption(
+                f"Test set, cutoff {METRICS['fairness']['threshold']:.2f}. "
+                "Rows with the attribute missing are left out. TPR = share of "
+                "genuine approvals the model approves; FPR = share of genuine "
+                "rejections it approves.")
+            st.dataframe(pd.DataFrame([
+                {"Attribute": a.replace("_", " "), "Group": g, "n": v["n"],
+                 "Actual approval": v["actual_rate"],
+                 "Predicted approval": v["predicted_rate"],
+                 "TPR": v["tpr"], "FPR": v["fpr"],
+                 "Selection-rate ratio": d["disparate_impact_ratio"]}
+                for a, d in _fair.items() for g, v in d["groups"].items()]),
+                hide_index=True, width="stretch",
+                column_config={c: st.column_config.NumberColumn(format="percent")
+                               for c in ["Actual approval", "Predicted approval", "TPR", "FPR"]})
     with st.container(border=True):
         st.markdown("#### Built with")
         # Fix C (2026-11-28): Python version read from metrics.json

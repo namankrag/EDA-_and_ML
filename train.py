@@ -329,6 +329,28 @@ perm = permutation_importance(fitted, X_test, y_test, n_repeats=10,
 perm_table = pd.DataFrame({"mean_importance": perm.importances_mean, "std": perm.importances_std},
                           index=X_test.columns).sort_values("mean_importance", ascending=False)
 
+# ---------------------------------------------------------------- fairness
+# Group fairness on TEST at the chosen threshold, for the attributes the
+# model takes as inputs. Descriptive only: nothing is selected on it. Rows
+# with the attribute missing are left out of that attribute's groups.
+def _r4(x):
+    return None if x is None or x != x else round(float(x), 4)
+_ft = X_test.assign(_y=y_test.to_numpy(), _p=(chosen_proba >= CHOSEN_THRESHOLD).astype(int))
+fairness = {"threshold": CHOSEN_THRESHOLD, "split": "test", "attributes": {}}
+for _attr in ["Gender", "Marital_Status", "Property_Area"]:
+    _groups = {}
+    for _lvl, _d in _ft.groupby(_attr):
+        _groups[str(_lvl)] = {"n": int(len(_d)), "actual_rate": _r4(_d["_y"].mean()),
+                              "predicted_rate": _r4(_d["_p"].mean()),
+                              "tpr": _r4(_d.loc[_d["_y"] == 1, "_p"].mean()),
+                              "fpr": _r4(_d.loc[_d["_y"] == 0, "_p"].mean())}
+    _pr = [g["predicted_rate"] for g in _groups.values()]
+    _tpr = [g["tpr"] for g in _groups.values()]
+    fairness["attributes"][_attr] = {
+        "groups": _groups,
+        "disparate_impact_ratio": _r4(min(_pr) / max(_pr)),
+        "tpr_gap": _r4(max(_tpr) - min(_tpr))}
+
 # ---------------------------------------------------------------- save + metrics
 final_model = best_model.best_estimator_
 joblib.dump(final_model, BASE / "loan_model.joblib")
@@ -401,6 +423,7 @@ metrics = {
   "bands": _bands,
   "outcome_distributions": _outcome,
   "missingness": _missing,
+  "fairness": fairness,
 }
 (BASE / "metrics.json").write_text(json.dumps(metrics, indent=2))
 print("wrote", BASE / "loan_model.joblib", "and", BASE / "metrics.json")

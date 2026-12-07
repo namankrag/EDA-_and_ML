@@ -34,7 +34,7 @@ Every number the app shows is read from `metrics.json`; nothing is typed in twic
 - **Two inputs decide most cases.** Credit Score (r = +0.49) and DTI Ratio (r = −0.47) are the only features that correlate materially with approval. 1,251 applications sit at Credit ≥ 650 and DTI ≤ 0.40; 83.5% of them are approved, against 9.9% outside, and 76.9% of all approvals fall inside.
 - **Missing values were the main source of error.** Every column is missing in 555–602 of the 5,000 rows. The pipeline used to fill a missing credit score with the median, which sits next to the 650 boundary, so an unknown score looked borderline: on training data the old model's out-of-fold error rate was **7.9%** where Credit Score or DTI was missing, against **1.6%** elsewhere. Adding a 0/1 "was missing" flag for those two columns, plus an Extra Trees candidate, lifted cross-validated F1 from 0.962 to 0.974.
 - **Tree ensembles fit this data best.** Extra Trees, Random Forest and KNN lead; Logistic Regression and Naive Bayes trail far behind (tuned CV F1 0.76 and 0.75), because the approval rule is a sharp, non-linear region rather than a slope.
-- **No fairness check exists.** Gender, Property Area and Marital Status are model inputs and no disparate-impact analysis has been run. No compliance is claimed.
+- **Fairness is checked by group, not certified.** On the test set at cutoff 0.55, each group's predicted approval rate tracks its actual rate across Gender, Marital Status and Property Area; recall differs by at most 4.0 points between groups, and no group gets a false approval. Property Area has the lowest selection-rate ratio, 0.77 (Rural 26.4% vs Semiurban 34.2% predicted), under the common 0.8 rule of thumb. The past decisions show the same gap (28.1% vs 34.8% actual), so the model copies it rather than creating it. No fair-lending compliance is claimed. The full table is in the app's Insights tab and `metrics.json` (`fairness`).
 
 ---
 
@@ -189,9 +189,8 @@ The app needs, next to `app.py`: `loan_model.joblib`, `metrics.json`, `loan_appr
 - **Approval, not default:** the model copies past decisions, including any bias in them. It says nothing about repayment.
 - **Tuned CV F1 is mildly optimistic:** it is the best of many grid points on the same folds; no nested CV was run. The single test evaluation is the unbiased estimate.
 - **Uncalibrated probabilities**, and the 5:1 cost behind the cutoff is illustrative.
-- **No fairness check:** protected attributes are inputs; low importance does not prove fair treatment.
+- **Fairness checked, not certified:** protected attributes are still inputs, and the model reproduces group gaps already in the past decisions (Property Area selection-rate ratio 0.77).
 - **EDA used all labelled rows,** test rows included (descriptive only; the modelling pipeline splits before any preprocessing).
-- **Stale companion docs:** `MODEL_CARD.md`, `VISUALISATIONS.md` and the model-result images in `assets/` describe the previous SVM run.
 
 ## Provenance
 

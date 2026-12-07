@@ -2859,5 +2859,78 @@
       "Employer_Category": 589,
       "Loan_Approved": 583
     }
+  },
+  "fairness": {
+    "threshold": 0.55,
+    "split": "test",
+    "attributes": {
+      "Gender": {
+        "groups": {
+          "Female": {
+            "n": 297,
+            "actual_rate": 0.3367,
+            "predicted_rate": 0.3232,
+            "tpr": 0.96,
+            "fpr": 0.0
+          },
+          "Male": {
+            "n": 468,
+            "actual_rate": 0.2756,
+            "predicted_rate": 0.2692,
+            "tpr": 0.9767,
+            "fpr": 0.0
+          }
+        },
+        "disparate_impact_ratio": 0.8329,
+        "tpr_gap": 0.0167
+      },
+      "Marital_Status": {
+        "groups": {
+          "Married": {
+            "n": 499,
+            "actual_rate": 0.2866,
+            "predicted_rate": 0.2725,
+            "tpr": 0.951,
+            "fpr": 0.0
+          },
+          "Single": {
+            "n": 292,
+            "actual_rate": 0.339,
+            "predicted_rate": 0.3253,
+            "tpr": 0.9596,
+            "fpr": 0.0
+          }
+        },
+        "disparate_impact_ratio": 0.8377,
+        "tpr_gap": 0.0086
+      },
+      "Property_Area": {
+        "groups": {
+          "Rural": {
+            "n": 246,
+            "actual_rate": 0.2805,
+            "predicted_rate": 0.2642,
+            "tpr": 0.942,
+            "fpr": 0.0
+          },
+          "Semiurban": {
+            "n": 161,
+            "actual_rate": 0.3478,
+            "predicted_rate": 0.3416,
+            "tpr": 0.9821,
+            "fpr": 0.0
+          },
+          "Urban": {
+            "n": 382,
+            "actual_rate": 0.3037,
+            "predicted_rate": 0.288,
+            "tpr": 0.9483,
+            "fpr": 0.0
+          }
+        },
+        "disparate_impact_ratio": 0.7734,
+        "tpr_gap": 0.0401
+      }
+    }
   }
 }

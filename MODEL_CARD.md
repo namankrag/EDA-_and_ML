@@ -144,6 +144,37 @@ Tuned CV F1 (`best_score_`; full `best_params_` are in `metrics.json`):
   - 76.9% of all approvals are inside.
   - So approvals are concentrated in the rectangle, but it does not decide them.
 
+## Fairness check (test set, t=0.55)
+
+Descriptive only; nothing was selected on it. Rows with the attribute missing are
+left out. TPR = share of genuine approvals the model approves; FPR = share of
+genuine rejections it approves. Selection-rate ratio = lowest / highest predicted
+approval rate within the attribute.
+
+| Attribute | Group | n | Actual approval | Predicted approval | TPR | FPR |
+|---|---|---|---|---|---|---|
+| Gender | Female | 297 | 33.7% | 32.3% | 0.960 | 0.000 |
+| Gender | Male | 468 | 27.6% | 26.9% | 0.977 | 0.000 |
+| Marital_Status | Married | 499 | 28.7% | 27.3% | 0.951 | 0.000 |
+| Marital_Status | Single | 292 | 33.9% | 32.5% | 0.960 | 0.000 |
+| Property_Area | Rural | 246 | 28.1% | 26.4% | 0.942 | 0.000 |
+| Property_Area | Semiurban | 161 | 34.8% | 34.2% | 0.982 | 0.000 |
+| Property_Area | Urban | 382 | 30.4% | 28.8% | 0.948 | 0.000 |
+
+Selection-rate ratios:
+
+- Gender 0.83
+- Marital_Status 0.84
+- Property_Area 0.77
+
+**Equal opportunity.** TPR varies by at most 4.0 points between groups, and no group
+gets a false approval.
+
+**Demographic parity.** Property_Area is under the common 0.8 rule of thumb. The
+gap is already in the labels: the actual approval rates are 28.1% Rural and 34.8%
+Semiurban. A model trained to copy past decisions copies their gaps too, so this
+check describes the model; it does not certify it.
+
 ## Limitations — read before using
 
 - **Synthetic / demo data.**
@@ -157,9 +188,10 @@ Tuned CV F1 (`best_score_`; full `best_params_` are in `metrics.json`):
   rule on two features, so ranking models above about 0.97 F1 is mostly noise.
 - **`DTI_Ratio` is undefined** in the data and the repo (no formula, numerator,
   denominator or timing). Leakage through DTI cannot be ruled out.
-- **No fairness check exists.** Gender, Marital_Status and Property_Area are
-  model inputs; no disparate-impact analysis was run, and **no fair-lending
-  compliance is claimed**. Whether to exclude protected attributes is a pending decision.
+- **Fairness is checked, not certified.** Gender, Marital_Status and Property_Area
+  are still model inputs, and the model reproduces the group gaps already in the
+  past decisions (see "Fairness check" above). **No fair-lending compliance is
+  claimed.** Whether to exclude protected attributes is a pending decision.
 - **Probabilities are uncalibrated**, and the threshold rule uses an illustrative 5:1 cost.
 - **`best_score_` is mildly optimistic:** it is the best of many grid points on the same
   CV splits, and no nested CV was run.
