@@ -2008,13 +2008,81 @@ with tab_predict:
             # loan_amount min is 1000, so no dead else-branch (m19).
             collat_coverage = (collateral / loan_amount) * 100
 
-            # 2 — Probability vs the cutoff. The old gauge repeated the
-            # verdict card's number and meter and broke in the half-width
-            # column, so only the metric with its cutoff delta stays.
-            st.metric(
-                "Approval probability", f"{prob_approval:.1%}",
-                delta=f"{(prob_approval - pred_threshold):+.1%} vs "
-                      f"{pred_threshold:.0%} cutoff")
+            # 2 — Probability, in context. Gauge kept but demoted: smaller
+            # (340 -> 260 px) and beside the number, below the verdict.
+            _p1, _p2 = st.columns([1, 1])
+            with _p1:
+                st.metric(
+                    "Approval probability", f"{prob_approval:.1%}",
+                    delta=f"{(prob_approval - pred_threshold):+.1%} vs "
+                          f"{pred_threshold:.0%} cutoff")
+                st.caption(
+                    f"Low-risk band starts at {low_risk_cut:.0%}. "
+                    "Probabilities are uncalibrated.")
+            with _p2:
+                with st.container(border=True):
+                    # Gauge steps derived from the cutoff (M18). Bar and
+                    # steps use the sage/brick outcome tokens; the threshold
+                    # line is the brass accent.
+                    cut_pct = pred_threshold * 100
+                    low_pct = low_risk_cut * 100
+                    fig_gauge = go.Figure(go.Indicator(
+                        mode="gauge",
+                        value=prob_approval * 100,
+                        # Fix B (2026-11-28): the gauge sits in a half-width
+                        # column, so at 390 px it is ~165 px wide and the
+                        # right tick "100" ran off the figure edge ("10").
+                        # The arc is inset (domain x 0.07–0.93) so the 0/50/
+                        # 100 labels sit inside the figure, the margins are
+                        # widened, and the ticks are explicit. Number/title
+                        # shrunk so they fit the narrow column too.
+                        domain={'x': [0.07, 0.93], 'y': [0.24, 1]},
+                        # One small title (the card has no heading, so the
+                        # name is not repeated). The number is an annotation
+                        # under the arc, not Plotly's built-in one: the arc
+                        # shrinks with the column but a fixed-size number
+                        # does not, so inside the arc they collided.
+                        title={'text': "Approval probability",
+                               'font': {'size': 13, 'color': "#A3ABA6"}},
+                        gauge={
+                            'axis': {'range': [0, 100], 'tickwidth': 1,
+                                     'tickcolor': "rgba(236,231,221,0.4)",
+                                     'tickvals': [0, 50, 100],
+                                     'ticktext': ["0", "50", "100"],
+                                     'tickfont': {'size': 12,
+                                                  'color': "#A3ABA6"}},
+                            'bar': {'color': "#6FA287" if is_approved
+                                    else "#C4745E", 'thickness': 0.35},
+                            'bgcolor': "rgba(26,32,36,0.6)",
+                            'borderwidth': 1,
+                            'bordercolor': "#2B3339",
+                            'steps': [
+                                {'range': [0, cut_pct],
+                                 'color': 'rgba(196,116,94,0.18)'},
+                                {'range': [cut_pct, low_pct],
+                                 'color': 'rgba(201,162,39,0.18)'},
+                                {'range': [low_pct, 100],
+                                 'color': 'rgba(111,162,135,0.18)'}
+                            ],
+                            'threshold': {
+                                'line': {'color': "#C9A227", 'width': 4},
+                                'thickness': 0.8,
+                                'value': cut_pct
+                            }
+                        }
+                    ))
+                    fig_gauge.update_layout(
+                        template="plotly_dark",
+                        height=230,
+                        margin=dict(l=24, r=24, t=44, b=8),
+                        annotations=[dict(
+                            text=f"{prob_approval:.1%}", x=0.5, y=0,
+                            xref="paper", yref="paper", yanchor="bottom",
+                            showarrow=False,
+                            font=dict(size=26, color="#ECE7DD"))],
+                        paper_bgcolor="rgba(0,0,0,0)"
+                    )
+                    st.plotly_chart(fig_gauge, width="stretch")
             st.caption(
                 f"In short: below {pred_threshold:.0%} is declined, "
                 f"{pred_threshold:.0%} to {low_risk_cut:.0%} is close to the "
